@@ -1,0 +1,19 @@
+name = "telegram-reminder-bot"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Раз в минуту проверяем, что пора отправить
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+TIMEZONE = "Europe/Berlin"
+# ID источника данных базы «Напоминалки» в Notion (collection://...)
+NOTION_DATA_SOURCE_ID = "42cc3817-e630-81b4-9c65-000bf4535186"
+
+# Секреты задаются командой `wrangler secret put <ИМЯ>` (см. README):
+#   BOT_TOKEN        — токен от @BotFather
+#   NOTION_TOKEN     — токен интеграции Notion
+#   WEBHOOK_SECRET   — любая длинная случайная строка
+#   ALLOWED_CHAT_ID  — твой chat id (бот подскажет его по /start)
