@@ -1,5 +1,24 @@
 # 🔔 Telegram-бот напоминаний
 
+> **Рабочая версия — PHP, папка `php/`.** Она работает на обычном хостинге (cPanel, PHP 7.4+, cron раз в минуту).
+> Версия для Cloudflare Workers (`src/`) описана ниже и оставлена как запасная.
+> **Одновременно включать обе нельзя**: напоминания будут приходить дважды.
+
+## Установка на хостинг (PHP)
+
+```
+~/reminder-bot/          ← php/app/    (вне папки сайта: код, config.php, state.json, error.log)
+~/bot.trots.stream/      ← php/public/ (папка поддомена: webhook.php)
+```
+
+1. Скопируй `config.example.php` в `~/reminder-bot/config.php` и впиши `BOT_TOKEN` и `NOTION_TOKEN`.
+2. Добавь в cron: `* * * * * /usr/local/bin/php $HOME/reminder-bot/tick.php >/dev/null 2>&1`
+3. В течение минуты бот сам подключится к Telegram. Нажми `/start`: **первый, кто это сделает, станет владельцем**, остальным бот не отвечает.
+
+Ошибки пишутся в `~/reminder-bot/error.log`. Тесты: `php php/test/run.php`.
+
+---
+
 Личный бот-напоминальщик: работает бесплатно на **Cloudflare Workers**, а все напоминания хранит в **Notion**. Редактировать их можно и в Telegram, и прямо в базе Notion.
 
 ## Что умеет

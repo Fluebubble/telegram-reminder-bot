@@ -3,3 +3,7 @@ node_modules/
 .dev.vars
 dist/
 *.log
+php/app/config.php
+php/app/state.json
+php/app/tick.lock
+php/app/error.log
