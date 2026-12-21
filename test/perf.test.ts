@@ -4,7 +4,7 @@ import { isDue } from "../src/schedule";
 
 function run(now: number) {
   for (let i = 0; i < 20; i++) {
-    const kind = (["repeat", "random", "once"] as const)[i % 3];
+    const kind = (["repeat", "random", "once"] as const)[i % 3]!;
     const r = { ...emptyReminder(now), id: String(i), kind, times: [540, 840, 1080], days: [0, 2, 4],
       windowFrom: 600, windowTo: 1260, count: 4, gap: 60, date: now + 86400e3 * i };
     const m = materialize(r, {}, now, "Europe/Berlin", Math.random);
