@@ -164,6 +164,8 @@ function parseStadt(string $json, string $today, string $to): array {
 
 /** Время начала со страницы события; при любой ошибке просто остаёмся без него. */
 function startTime(string $html, string $day): string {
+    // точнее всего разметка schema.org: там отдельная дата на каждый показ
+    if (preg_match('/"startDate"\s*:\s*"' . $day . 'T(\d{2}:\d{2})/', $html, $x) && $x[1] !== '00:00') return $x[1];
     [$y, $m, $d] = array_map('intval', explode('-', $day));
     $re = '/\b' . $d . '\. ' . MON_DE[$m] . ' ' . $y . ',? (\d{1,2}:\d{2}) Uhr/u';
     $txt = clean(html_entity_decode(strip_tags($html), ENT_QUOTES, 'UTF-8'));

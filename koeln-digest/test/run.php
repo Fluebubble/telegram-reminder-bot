@@ -82,6 +82,7 @@ $go('2027-01-05 09:00'); ok('прошедшее удалено с именами
 $pm(1, '/preview'); $go('2027-01-05 10:00'); $pv = $of('sendMessage'); ok('/preview только владельцу', count($pv) === 1 && $pv[0]['chat_id'] === '1' && !isset($pv[0]['reply_markup']));
 $down = ['mvp.de', 'stadt-koeln']; $go('2027-01-05 14:00'); ok('всё лежит: ничего не шлёт', !$of('sendMessage'));
 handleUpdate(['message' => ['chat' => ['id' => -100, 'type' => 'group'], 'migrate_to_chat_id' => -200]], $at('2027-01-02 15:00')); ok('смена номера группы', state()['chat'] === '-200');
+ok('время из schema.org по нужной дате', startTime('{"startDate":"2026-12-28T20:15:00+01:00"},{"startDate":"2027-05-19T19:00:00+02:00"}', '2027-05-19') === '19:00');
 // Настройки
 $set = function (string $c, int $uid = 1, $chat = 1) use (&$sent, $at) { $sent = []; handleUpdate(['callback_query' => ['id' => 'q', 'data' => "s:$c", 'from' => ['id' => $uid, 'first_name' => 'X'], 'message' => ['message_id' => 9, 'chat' => ['id' => $chat]]]], $at('2026-12-28 10:00')); };
 $down = []; state(function ($s) { unset($s['ev'], $s['shown'], $s['board'], $s['sent'], $s['posted'], $s['poll'], $s['ask']); return $s; });
