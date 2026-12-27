@@ -252,6 +252,14 @@ function bind(array $chat, ?int $thread): void {
     state(function ($s) { unset($s['board']['msg']); $s['ask'] = 'now'; return $s; }); // афиша появится через пару минут
 }
 
+/** Подключает замеченную группу, если владелец в ней администратор. Порядок «/start» и «добавил в группу» не важен. */
+function tryBind(): void {
+    $s = state();
+    if (!empty($s['chat']) || empty($s['owner']) || empty($s['seen'])) return;
+    $m = tg('getChatMember', ['chat_id' => $s['seen'], 'user_id' => (int) $s['owner']]);
+    if (in_array($m['status'] ?? '', ['creator', 'administrator'], true)) bind(['id' => $s['seen']], null);
+}
+
 function handleUpdate(array $u, DateTimeImmutable $now): void {
     if (isset($u['callback_query'])) { onButton($u['callback_query'], $now); return; }
     if (isset($u['poll_answer'])) {
@@ -263,11 +271,28 @@ function handleUpdate(array $u, DateTimeImmutable $now): void {
         return;
     }
     $owner = (string) (state()['owner'] ?? '');
-    if (isset($u['my_chat_member'])) { // бота добавил в группу владелец
+    if (isset($u['my_chat_member'])) { // бота добавили, повысили или удалили
         $m = $u['my_chat_member'];
+        $id = (string) $m['chat']['id'];
         $in = in_array($m['new_chat_member']['status'] ?? '', ['member', 'administrator'], true);
-        $was = in_array($m['old_chat_member']['status'] ?? '', ['member', 'administrator'], true);
-        if ($in && !$was && $owner !== '' && (string) $m['from']['id'] === $owner && in_array($m['chat']['type'], ['group', 'supergroup'], true) && empty(state()['chat'])) bind($m['chat'], null);
+        $mine = $owner !== '' && (string) $m['from']['id'] === $owner;
+        if ($m['chat']['type'] === 'channel') {
+            if ($in && $mine) tg('sendMessage', ['chat_id' => $owner, 'text' => 'Это канал, а мне нужна группа: в каналах не работают списки «кто идёт» и опрос.']);
+            return;
+        }
+        if (!in_array($m['chat']['type'], ['group', 'supergroup'], true)) return;
+        if (!$in) {
+            state(function ($s) use ($id) {
+                if (($s['chat'] ?? '') === $id) unset($s['chat'], $s['thread'], $s['board']['msg']);
+                if (($s['seen'] ?? '') === $id) unset($s['seen']);
+                return $s;
+            });
+            return;
+        }
+        if (!empty(state()['chat'])) return;
+        if ($mine) { bind($m['chat'], null); return; }
+        state(function ($s) use ($id) { $s['seen'] = $id; return $s; });
+        tryBind();
         return;
     }
     $m = $u['message'] ?? null;
@@ -279,7 +304,21 @@ function handleUpdate(array $u, DateTimeImmutable $now): void {
     $cmd = strtolower(explode('@', explode(' ', trim($m['text'] ?? ''))[0])[0]);
     $from = (string) ($m['from']['id'] ?? '');
     if ($m['chat']['type'] !== 'private') {
-        if ($cmd === '/here' && $from === $owner && $owner !== '') bind($m['chat'], !empty($m['is_topic_message']) ? (int) $m['message_thread_id'] : null);
+        $id = (string) $m['chat']['id'];
+        if ($cmd === '/here' && $owner !== '') {
+            $ok = $from === $owner;
+            if (!$ok && (string) ($m['sender_chat']['id'] ?? '') === $id) { // админ пишет анонимно: проверяем, что владелец здесь админ
+                $a = tg('getChatMember', ['chat_id' => $id, 'user_id' => (int) $owner]);
+                $ok = in_array($a['status'] ?? '', ['creator', 'administrator'], true);
+            }
+            if ($ok) bind($m['chat'], !empty($m['is_topic_message']) ? (int) $m['message_thread_id'] : null);
+            return;
+        }
+        $s = state();
+        if (empty($s['chat']) && ($s['seen'] ?? '') !== $id) { // группа ещё не подключена, а бот в ней уже есть
+            state(function ($s) use ($id) { $s['seen'] = $id; return $s; });
+            tryBind();
+        }
         return;
     }
     if ($cmd === '/start' && $owner === '') { // первый становится владельцем
@@ -287,6 +326,7 @@ function handleUpdate(array $u, DateTimeImmutable $now): void {
         state(function ($s) use ($from) { $s['owner'] = $s['owner'] ?? $from; return $s; });
     }
     if ($from !== $owner) return;
+    try { tryBind(); } catch (RuntimeException $e) { logErr($e); }
     if ($cmd === '/start') tg('setMyCommands', ['scope' => ['type' => 'chat', 'chat_id' => $from], 'commands' => [
         ['command' => 'settings', 'description' => 'Настройки'],
         ['command' => 'preview', 'description' => 'Подборка только мне'],

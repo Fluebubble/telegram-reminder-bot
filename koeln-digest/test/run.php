@@ -9,7 +9,7 @@ $sent = []; $down = []; $mid = 100; $cancel = false;
 $GLOBALS['HTTP_MOCK'] = function (string $url, ?array $post) use ($F, &$sent, &$down, &$mid, &$cancel): string {
     foreach ($down as $d) if (strpos($url, $d) !== false) throw new RuntimeException("$d: HTTP 503");
     if (strpos($url, 'api.telegram.org') !== false) {
-        $m = basename($url); $mid++; $sent[] = [$m, $post];
+        $m = basename($url); if ($m === 'getChatMember') return json_encode(['ok' => true, 'result' => ['status' => $post['chat_id'] == -300 ? 'creator' : 'left']]); $mid++; $sent[] = [$m, $post];
         return json_encode(['ok' => true, 'result' => ['message_id' => $mid, 'poll' => ['id' => 'P1']]]);
     }
     if (strpos($url, 'events-od.php')) return file_get_contents($F . 'stadt.json');
@@ -111,6 +111,16 @@ $set('pause'); $go('2026-12-31 13:00'); ok('на паузе в группу ни
 $set('pause'); $set('day'); $go('2026-12-31 13:02'); ok('день опроса пятница: в четверг опроса нет', !$of('sendPoll'));
 $go('2027-01-01 13:00'); ok('в пятницу есть, на эти же выходные', count($of('sendPoll')) === 1 && strpos($of('sendMessage')[0]['text'], '1 января – 3 января') !== false);
 ok('среда: пт–вс той же недели', weekendDays('2026-12-30') === ['2027-01-01', '2027-01-03']);
+// Подключение группы в любом порядке
+$reset = function () { state(function ($s) { unset($s['chat'], $s['seen'], $s['thread'], $s['board'], $s['ask']); return $s; }); };
+$grp = function (array $m, int $chat) use ($at) { handleUpdate(['message' => $m + ['chat' => ['id' => $chat, 'type' => 'supergroup'], 'from' => ['id' => 50], 'text' => 'привет']], $at('2026-12-28 10:00')); };
+$reset(); state(function ($s) { unset($s['owner']); return $s; }); $add(1, -300); ok('добавили до /start: ждёт', empty(state()['chat']));
+$pm(1, '/start'); ok('после /start группа подключилась сама', (state()['chat'] ?? '') === '-300');
+$reset(); $grp([], -300); ok('подключается по любому сообщению', (state()['chat'] ?? '') === '-300');
+$reset(); $grp([], -666); ok('чужая группа по сообщению не подключается', empty(state()['chat']));
+$reset(); $grp(['text' => '/here', 'sender_chat' => ['id' => -300]], -300); ok('/here от анонимного админа', (state()['chat'] ?? '') === '-300');
+$reset(); $grp(['text' => '/here', 'sender_chat' => ['id' => -666]], -666); ok('/here из чужой группы не работает', empty(state()['chat']));
+$reset(); $add(1, -300); handleUpdate(['my_chat_member' => ['chat' => ['id' => -300, 'type' => 'supergroup'], 'from' => ['id' => 1], 'old_chat_member' => ['status' => 'member'], 'new_chat_member' => ['status' => 'left']]], $at('2026-12-28 10:00')); ok('удалили из группы: отключается', empty(state()['chat']));
 array_map('unlink', glob("$sf*")); @unlink(dirname(__DIR__) . '/error.log');
 if (in_array('--show', $argv, true)) {
     foreach ($menu['reply_markup']['inline_keyboard'] as $row) echo '[ ', implode(' | ', array_column($row, 'text')), " ]\n";
