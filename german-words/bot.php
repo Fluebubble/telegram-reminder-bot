@@ -151,7 +151,7 @@ function grade(array $q, bool $right, int $now, string $note = ''): void {
         $last = count($s['train']['seen'] ?? []) >= ($s['train']['size'] ?? 0);
         $rows[] = $last ? [btn('🏁 Итог', 'next')] : [btn('⏹ Закончить', 'end'), btn('➡️ Дальше', 'next')];
     } else {
-        $rows[] = [btn('➡️ Ещё вопрос', 'more'), btn('🏋️ Тренировка', 'train')];
+        $rows[] = [btn('➡️ Ещё вопрос', 'more'), btn('🏠 Меню', 'menu')];
     }
     if ($w['url'] !== '') $rows[] = [['text' => '📖 Открыть в Notion', 'url' => $w['url']]];
     show($text, $rows, $q['mid']);
@@ -200,7 +200,7 @@ function finishTraining(?int $mid): void {
         $text .= "\n\nЕщё раз посмотри:";
         foreach ($t['bad'] as $id) if (isset($items[$id])) $text .= "\n• <b>" . esc($items[$id]['w']) . '</b> — ' . esc($items[$id]['tr']);
     }
-    show($text, [[btn('🔁 Ещё ' . setting('train'), 'train'), btn(B_STATS, 'stats')]], $mid);
+    show($text, [[btn('🔁 Ещё ' . setting('train'), 'train'), btn(B_STATS, 'stats')], [btn('🏠 Меню', 'menu')]], $mid);
 }
 
 // ---------- Экраны ----------
@@ -225,7 +225,7 @@ function statsView(int $now): array {
         $t .= "\n\n<b>Самые трудные</b>";
         foreach (array_slice($hard, 0, 5) as $w) $t .= "\n• " . esc($w['w']) . ' — ' . esc($w['tr']);
     }
-    return [$t, [[btn('🏋️ Тренировка', 'train'), btn(B_SET, 'set')]]];
+    return [$t, [[btn('🏋️ Тренировка', 'train'), btn(B_SET, 'set')], [btn('🏠 Меню', 'menu')]]];
 }
 
 function paused(string $today): bool { return setting('pause') !== '' && setting('pause') > $today; }
@@ -297,12 +297,19 @@ function onText(string $t, int $now): void {
     if ($t === B_NOW || $c === '/now') { state(function ($s) { unset($s['train']); return $s; }); if (!ask('now', $now)) nothing(); return; }
     if ($t === B_STATS || $c === '/stats') { [$x, $r] = statsView($now); show($x, $r); return; }
     if ($t === B_SET || $c === '/settings') { [$x, $r] = settingsView($now); show($x, $r); return; }
-    hello();
+    if ($c === '/menu') menu(); else hello();
 }
 
 function hello(): void {
+    show('👋 Готов. Меню есть и под строкой ввода: если его не видно, нажми там значок с четырьмя кружками или квадратиками.');
+    menu();
+}
+
+/** Меню прямо в сообщении: видно всегда, даже если Telegram свернул клавиатуру. */
+function menu(): void {
     $n = counts(words()['items'] ?? [], dayKey(time()))['all'];
-    show("👋 Готов. В базе $n слов.\n\nТри способа учить:\n• я сам присылаю случайное слово несколько раз в день;\n• <b>Вопрос сейчас</b> — одно слово, когда есть минута;\n• <b>Тренировка</b> — " . setting('train') . " слов подряд.\n\nОтветы сразу попадают в Notion. Кнопки внизу 👇");
+    show("🏠 <b>Меню</b>\nВ базе $n слов.\n\nТри способа учить:\n• я сам присылаю случайное слово несколько раз в день;\n• <b>Вопрос сейчас</b> — одно слово, когда есть минута;\n• <b>Тренировка</b> — " . setting('train') . " слов подряд.\n\nОтветы сразу попадают в Notion.",
+        [[btn(B_TRAIN, 'train'), btn(B_NOW, 'now')], [btn(B_STATS, 'stats'), btn(B_SET, 'set')]]);
 }
 
 function onButton(array $cb, int $now): void {
@@ -351,6 +358,13 @@ function onButton(array $cb, int $now): void {
         case 'more':
             $job = function () use ($now) { if (!ask('now', $now)) nothing(); };
             break;
+        case 'now':
+            $job = function () use ($now) {
+                state(function ($s) { unset($s['train']); return $s; });
+                if (!ask('now', $now)) nothing();
+            };
+            break;
+        case 'menu': $job = function () { menu(); }; break;
         case 'train': $job = function () use ($now) { startTraining($now); }; break;
         case 'end': $job = function () use ($mid) { finishTraining($mid); }; break;
         case 'stats': $job = function () use ($now) { [$x, $r] = statsView($now); show($x, $r); }; break;
@@ -427,14 +441,14 @@ function schedule(int $now): void {
 
 function ensureWebhook(): void {
     $c = cfg();
-    $key = md5($c['BOT_TOKEN'] . $c['WEBHOOK_URL']);
+    $key = md5($c['BOT_TOKEN'] . $c['WEBHOOK_URL'] . '2');
     $s = state();
     if (($s['hook'] ?? '') === $key) return;
     $secret = $s['secret'] ?? bin2hex(random_bytes(24));
     state(function ($s) use ($secret) { $s['secret'] = $secret; return $s; });
     tg('setWebhook', ['url' => $c['WEBHOOK_URL'], 'secret_token' => $secret, 'allowed_updates' => ['message', 'callback_query']]);
     tg('setMyCommands', ['commands' => [
-        ['command' => 'train', 'description' => 'Тренировка'], ['command' => 'now', 'description' => 'Вопрос сейчас'],
+        ['command' => 'menu', 'description' => 'Меню'], ['command' => 'train', 'description' => 'Тренировка'], ['command' => 'now', 'description' => 'Вопрос сейчас'],
         ['command' => 'stats', 'description' => 'Статистика'], ['command' => 'settings', 'description' => 'Настройки'],
     ]]);
     state(function ($s) use ($key) { $s['hook'] = $key; return $s; });
