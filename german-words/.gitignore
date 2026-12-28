@@ -1,0 +1,6 @@
+config.php
+state.json*
+words.json*
+tick.lock
+notion.lock
+error.log
