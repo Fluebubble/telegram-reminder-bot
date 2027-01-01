@@ -16,10 +16,10 @@ const SCHEMA = [
     'pills' => ['Препарат' => 'title', 'Доза' => 'rich_text', 'Время' => 'rich_text', 'Начал' => 'date', 'Приём, дней' => 'number', 'Сколько дней перерыв' => 'number', 'Циклов' => 'number',
         'Каждые N дней' => 'number', 'Дни недели' => 'multi_select', 'Активно' => 'checkbox', 'Когда закончить' => 'date', 'Когда начать следующий прием' => 'date', 'Закончил' => 'date'],
     'log' => ['Запись' => 'title', 'Событие' => 'select', 'Дата' => 'date', 'Счётчик' => 'relation', 'Препарат' => 'relation'],
-    'kaizen' => ['Name' => 'title', 'Type' => 'multi_select', 'Progress' => 'status', 'Date' => 'date', 'HighTask' => 'relation', 'Done/Undone Date' => 'date'],
+    'kaizen' => ['Name' => 'title', 'Type' => 'multi_select', 'Progress' => 'status', 'Date' => 'date', 'HighTask' => 'relation', 'Done/Undone Date' => 'date', 'Invest/Spend' => 'multi_select'],
 ];
 $db = ['counters' => [], 'pills' => [], 'log' => [], 'kaizen' => [], 'rem' => []];
-$sent = []; $seq = 0; $down = false; $clock = '2026-12-01T00:00:00.000Z'; $calls = 0;
+$sent = []; $seq = 0; $down = false; $clock = '2026-12-01T00:00:00.000Z'; $calls = 0; $tpl = 0; $noTpl = false;
 function pg($id, $p, $born) {
     foreach ($p as &$v) foreach (['title', 'rich_text'] as $k) if (isset($v[$k])) foreach ($v[$k] as &$t) $t['plain_text'] = $t['text']['content'];
     unset($v, $t);
@@ -52,7 +52,7 @@ function checkTg($m, $b) {
     }
     foreach ($b['reply_markup']['inline_keyboard'] ?? [] as $row) { ok($row && count($row) <= 8, 'ряд кнопок'); foreach ($row as $k) ok(isset($k['url']) || strlen($k['callback_data']) <= 64, 'длина кнопки ' . ($k['callback_data'] ?? '')); }
 }
-$GLOBALS['HTTP_MOCK'] = function ($m, $url, $b) use (&$db, &$sent, &$seq, &$down, &$clock, &$calls) {
+$GLOBALS['HTTP_MOCK'] = function ($m, $url, $b) use (&$db, &$sent, &$seq, &$down, &$clock, &$calls, &$tpl, &$noTpl) {
     json_encode($b, JSON_THROW_ON_ERROR);
     if (strpos($url, 'telegram')) { checkTg(basename($url), $b); $sent[] = [basename($url), $b]; return [200, ['ok' => true, 'result' => ['message_id' => count($sent)]]]; }
     $calls++;
@@ -61,8 +61,9 @@ $GLOBALS['HTTP_MOCK'] = function ($m, $url, $b) use (&$db, &$sent, &$seq, &$down
         $k = array_search($x[1], DS, true) ?: 'rem';
         return [200, ['results' => array_values(array_filter($db[$k], fn($p) => match_f($b['filter'] ?? null, $p))), 'has_more' => false]];
     }
-    if (preg_match('#/data_sources/([^/?]+)$#', $url)) { $r = []; foreach (SCHEMA['kaizen'] as $n => $t) $r[$n] = ['id' => 'a%5B' . md5($n)]; return [200, ['properties' => $r]]; }
+    if (preg_match('#/data_sources/([^/?]+)$#', $url)) { $r = []; foreach (SCHEMA['kaizen'] as $n => $t) $r[$n] = ['id' => 'a%5B' . md5($n)]; $r['Invest/Spend']['multi_select']['options'] = [['name' => '💪 Will'], ['name' => '❤️ I. Health'], ['name' => 'S. Money'], ['name' => '📘 I. Knowledge/Productivity']]; return [200, ['properties' => $r]]; }
     if ($m === 'POST') {
+        if (isset($b['template'])) { $tpl++; if ($noTpl) return [404, ['message' => 'Could not find page with ID']]; }
         $ds = $b['parent']['data_source_id'];
         checkProps($ds, $b['properties']);
         $id = str_pad(dechex(++$seq), 32, '0', STR_PAD_LEFT);
@@ -71,6 +72,8 @@ $GLOBALS['HTTP_MOCK'] = function ($m, $url, $b) use (&$db, &$sent, &$seq, &$down
     $id = basename($url);
     foreach ($db as $k => $rows) if (isset($rows[$id])) {
         if (!empty($b['in_trash'])) { unset($db[$k][$id]); return [200, []]; }
+        if (isset($b['template'])) { $tpl++; $b['properties'] = ['Type' => ['multi_select' => [['name' => 'Project']]], 'Name' => ['title' => [['text' => ['content' => 'ProjectTemplate']]]]]; }
+        if ($m === 'GET') return [200, $db[$k][$id]];
         checkProps(DS[$k] ?? '', $b['properties']);
         $q = pg($id, $b['properties'], $clock);
         $db[$k][$id]['properties'] = array_merge($db[$k][$id]['properties'], $q['properties']);
@@ -158,11 +161,21 @@ $press("p:a:$p2", $f1); $press("p:a:$p2", $f1); ok(cache()['pills'][$p2]['start'
 // ---------- Привычки ----------
 $clock = '2026-12-01T00:00:00.000Z';
 $go('🔁 Привычки', $T); ok(strpos($last(), 'Пока пусто') !== false, 'привычек нет');
-$press('h:new', $T); $go('Медитация', $T); $press('f:60', $T); $go('07:30', $T); $press('f:1', $T); $press('f:завтра', $T);
+$press('h:new', $T); $go('Медитация 60д', $T); ok(strpos($last(), 'сами задачи') !== false, 'спросил имя задач'); $go('Медитация', $T);
+ok(strpos($last(), 'Invest/Spend') !== false, 'спросил Invest/Spend'); $go('текст', $T); ok(strpos($last(), 'Выбери кнопками') !== false, 'текст вместо кнопки');
+$press('f:#1', $T); $press('f:#0', $T); $press('f:#2', $T); $press('f:#2', $T); ok(state()['flow']['sel'] === ['💪 Will', '❤️ I. Health'], 'выбор и отмена варианта');
+$press('f:#split', $T); ok(strpos($last(), 'для задач') !== false, 'отдельно для задач'); $press('f:#1', $T); $press('f:#ok', $T); $press('f:#0', $T); ok(strpos($alert(), 'неактуален') !== false, 'старая кнопка выбора'); $press('f:60', $T); $go('07:30', $T); $press('f:1', $T); $press('f:завтра', $T);
 ok(strpos($last(), '02.01.2027 — 02.03.2027') !== false, 'сроки: ' . $last()); $press('f:ok', $T);
 $h = $first('habits'); ok(strpos($last(), '0 из 60') !== false && strpos($last(), 'осталось: 60') !== false, 'счёт до записи');
 ok(array_column($db['kaizen'][$h]['properties']['Type']['multi_select'], 'name') === ['Project', 'Habit'], 'тип Habit');
-trackTick($T + 300); $ts = tasksOf($h); ok(count($ts) === 60 && empty(state()['jobs']) && $ts[59]['name'] === 'Медитация (60)', '60 задач в Kaizen');
+ok($tpl === 1, 'создан из шаблона');
+$ready = function () { state(function ($s) { foreach ($s['jobs'] ?? [] as $i => $j) unset($s['jobs'][$i]['after']); return $s; }); };
+$db['kaizen'][$h]['properties']['Type']['multi_select'] = [['name' => 'Project']]; $db['kaizen'][$h]['properties']['Invest/Spend']['multi_select'] = []; // шаблон перезаписал свойства
+state(function ($s) { foreach ($s['jobs'] as $i => $j) if (isset($j['after'])) $s['jobs'][$i]['after'] = time() + 45; return $s; }); trackTick($T + 240); ok(count(state()['jobs']) === 1 && isset(cache()['habits'][$h]), 'ждёт, пока шаблон применится');
+$press("h:name:$h", $T); $go('Медитация 2 мес', $T); $press("h:name:$h", $T); $go('Медитация 60д', $T);
+$ready(); trackTick($T + 300); ok(array_column($db['kaizen'][$h]['properties']['Type']['multi_select'], 'name') === ['Project', 'Habit'], 'тип Habit восстановлен'); $ts = tasksOf($h); ok(count($ts) === 60 && empty(state()['jobs']) && $ts[59]['name'] === 'Медитация (60)', '60 задач в Kaizen');
+$inv = fn($id) => array_column($db['kaizen'][$id]['properties']['Invest/Spend']['multi_select'], 'name');
+ok(state()['plan'][$h]['times'] === [450] && $inv($h) === ['💪 Will', '❤️ I. Health'] && $inv($ts[0]['id']) === ['❤️ I. Health'] && $db['kaizen'][$h]['properties']['Name']['title'][0]['plain_text'] === 'Медитация 60д', 'Invest/Spend у проекта и задач');
 sync('habits', $T + 700); ok(count(tasksOf($h)) === 60 && tasksOf($h)[0]['dt'], 'прочитались обратно');
 $m = at('2027-01-02', 450); trackTick($m); ok($count('Повторение 1 из 60') === 1, 'напоминание'); trackTick($m + 60); ok($count('Повторение 1 из 60') === 1, 'без дублей');
 $press('hd:' . $ts[0]['id'], $m + 60); ok(strpos($last(), '✅ Сделано') !== false && $db['kaizen'][$ts[0]['id']]['properties']['Progress']['status']['name'] === 'Done', 'выполнено');
@@ -175,6 +188,17 @@ ok(dayKey($o[0]['at']) === '2027-01-06' && count($o) === 58 && $db['kaizen'][$o[
 $press("h:times:$h", $q); $go('20:00', $q); trackTick($q + 60); ok(loc(array_values(array_filter(tasksOf($h), 'isOpen'))[0]['at'])->format('d H:i') === '05 20:00', 'новое время привычки');
 $press("h:more:$h", $q); $press('f:10', $q); trackTick($q + 120); $ts = tasksOf($h); ok(count($ts) === 70 && end($ts)['name'] === 'Медитация (70)' && count(array_unique(array_column($ts, 'at'))) === 70, 'ещё 10');
 $press("h:a:$h", $q); $z = $count('Повторение'); trackTick(at('2027-01-05', 1200)); ok($count('Повторение') === $z, 'пауза привычки'); $press("h:a:$h", $q);
+
+$inv = function ($id) use (&$db) { return array_column($db['kaizen'][$id]['properties']['Invest/Spend']['multi_select'], 'name'); };
+ok($inv(end($ts)['id']) === ['❤️ I. Health'], 'добавленные повторения с тем же Invest/Spend');
+$press("h:tname:$h", $q); $go('Медитация утром', $q); trackTick($q + 180); $ts = tasksOf($h); ok($db['kaizen'][$ts[0]['id']]['properties']['Name']['title'][0]['plain_text'] === 'Медитация утром (1)' && preg_match('/^Медитация утром \(70\)$/u', end($ts)['name']), 'переименовал задачи');
+$press("h:inv:$h", $q); ok(state()['flow']['sel'] === ['💪 Will', '❤️ I. Health'], 'текущий выбор отмечен'); $press('f:#0', $q); $press('f:#3', $q); $press('f:#ok', $q); trackTick($q + 240);
+ok($inv($h) === ['❤️ I. Health', '📘 I. Knowledge/Productivity'] && $inv($ts[5]['id']) === $inv($h) && empty(state()['jobs']), 'сменил Invest/Spend'); ok(strpos($last(), '💎 ❤️ I. Health, 📘 I. Knowledge/Productivity') !== false, 'карточка: ' . $last());
+// вариант «как проект» и без Invest/Spend
+$press('h:new', $q); $go('Бег', $q); $press('f:-', $q); $press('f:#ok', $q); $press('f:10', $q); $press('f:09:00', $q); $press('f:1', $q); $press('f:завтра', $q); ok(strpos($last(), 'Задачи: Бег (1)') !== false && strpos($last(), '💎') === false, 'как проект'); $noTpl = true; $press('f:ok', $q); $noTpl = false; $ready(); trackTick($q + 300);
+$run = array_key_last(cache()['habits']); ok(count(tasksOf($run)) === 10 && tasksOf($run)[0]['name'] === 'Бег (1)' && $inv($run) === [], 'бег создан'); $press("h:xy:$run", $q); trackTick($q + 360);
+$press("h:tpl:$h", $q); $press("h:ty:$h", $q); trackTick($q + 400); ok($tpl === 3 && $db['kaizen'][$h]['properties']['Name']['title'][0]['plain_text'] === 'ProjectTemplate', 'шаблон на готовый проект');
+$ready(); trackTick($q + 460); ok($db['kaizen'][$h]['properties']['Name']['title'][0]['plain_text'] === 'Медитация 60д' && array_column($db['kaizen'][$h]['properties']['Type']['multi_select'], 'name') === ['Project', 'Habit'], 'свойства сохранились');
 
 // ---------- Сегодня, статистика, сводка ----------
 $y = at('2027-01-05', 1210); $go('📅 Сегодня', $y); ok(strpos($last(), '🔁 Медитация') !== false && strpos($last(), 'Счётчики') !== false, 'сегодня: ' . $last());

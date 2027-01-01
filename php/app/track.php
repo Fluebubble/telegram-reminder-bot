@@ -9,6 +9,7 @@ const DS = [
     'log' => '448c3817-e630-81cf-9096-000bb085aa20',
     'kaizen' => '72055a7a-76bf-48fe-aeba-24c5b125fc95',
 ];
+const TEMPLATE = '581e5dfa67ff4b659befae2d48fc2aae'; // ProjectTemplate в Kaizen DB
 const MILESTONES = [3, 7, 14, 21, 30, 45, 60, 90, 120, 150, 180, 200, 250, 300, 365];
 const NAG = 3600;      // повторить напоминание о приёме через час
 const DIGEST = 1290;   // 21:30 — вечерняя сводка
@@ -54,6 +55,8 @@ function pNum(array $x, string $n): ?int { return isset($x[$n]['number']) ? (int
 function pDay(array $x, string $n): ?string { $t = notionDate($x[$n]['date'] ?? null); return $t === null ? null : dayKey($t); }
 function pRel(array $x, string $n): ?string { return isset($x[$n]['relation'][0]['id']) ? str_replace('-', '', $x[$n]['relation'][0]['id']) : null; }
 
+function pInv(array $x): array { return array_column($x['Invest/Spend']['multi_select'] ?? [], 'name'); }
+
 function rowOf(string $sec, array $p): array {
     $x = $p['properties'];
     $r = ['id' => str_replace('-', '', $p['id']), 'url' => $p['url'] ?? '', 'born' => strtotime($p['created_time'] ?? 'now')];
@@ -70,9 +73,9 @@ function rowOf(string $sec, array $p): array {
     }
     if ($sec === 'log') return ['id' => $r['id'], 'ev' => $x['Событие']['select']['name'] ?? '', 'at' => notionDate($x['Дата']['date'] ?? null) ?? $r['born'],
         'c' => pRel($x, 'Счётчик'), 'p' => pRel($x, 'Препарат')];
-    if ($sec === 'habits') return $r + ['name' => pText($x, 'Name') ?: 'Без названия', 'st' => $x['Progress']['status']['name'] ?? ''];
+    if ($sec === 'habits') return $r + ['name' => pText($x, 'Name') ?: 'Без названия', 'st' => $x['Progress']['status']['name'] ?? '', 'inv' => pInv($x)];
     return ['id' => $r['id'], 'h' => pRel($x, 'HighTask'), 'name' => pText($x, 'Name'), 'at' => notionDate($x['Date']['date'] ?? null),
-        'dt' => strlen($x['Date']['date']['start'] ?? '') > 10, 'st' => $x['Progress']['status']['name'] ?? ''];
+        'dt' => strlen($x['Date']['date']['start'] ?? '') > 10, 'st' => $x['Progress']['status']['name'] ?? '', 'inv' => pInv($x)];
 }
 
 function queryAll(string $ds, ?array $filter, array $props = []): array {
@@ -115,9 +118,9 @@ function sync(string $sec, int $now): void {
         $f = [['property' => 'Type', 'multi_select' => ['contains' => 'Habit']], ['property' => 'Type', 'multi_select' => ['contains' => 'Project']]];
         foreach (['Done', 'Done Week', 'Undone'] as $s) $f[] = ['property' => 'Progress', 'status' => ['does_not_equal' => $s]];
         $new = ['habits' => [], 'tasks' => []];
-        foreach (queryAll(ds('kaizen'), ['and' => $f], ['Name', 'Progress', 'Type']) as $p) { $r = rowOf('habits', $p); $new['habits'][$r['id']] = $r; }
+        foreach (queryAll(ds('kaizen'), ['and' => $f], ['Name', 'Progress', 'Type', 'Invest/Spend']) as $p) { $r = rowOf('habits', $p); $new['habits'][$r['id']] = $r; }
         foreach ($new['habits'] as $id => $h)
-            foreach (queryAll(ds('kaizen'), ['property' => 'HighTask', 'relation' => ['contains' => $id]], ['Name', 'Progress', 'Date', 'HighTask']) as $p) {
+            foreach (queryAll(ds('kaizen'), ['property' => 'HighTask', 'relation' => ['contains' => $id]], ['Name', 'Progress', 'Date', 'HighTask', 'Invest/Spend']) as $p) {
                 $r = rowOf('tasks', $p);
                 $r['h'] = $id;
                 $new['tasks'][$r['id']] = $r;
@@ -173,8 +176,8 @@ const FIELDS = [
     'pills' => ['name' => ['Препарат', 'title'], 'dose' => ['Доза', 'text'], 'start' => ['Начал', 'day'], 'len' => ['Приём, дней', 'num'], 'rest' => ['Сколько дней перерыв', 'num'],
         'cycles' => ['Циклов', 'num'], 'every' => ['Каждые N дней', 'num'], 'on' => ['Активно', 'check'], 'end' => ['Когда закончить', 'day'],
         'next' => ['Когда начать следующий прием', 'day'], 'fin' => ['Закончил', 'day']],
-    'habits' => ['name' => ['Name', 'title'], 'st' => ['Progress', 'status']],
-    'tasks' => ['name' => ['Name', 'title'], 'at' => ['Date', 'time'], 'st' => ['Progress', 'status'], 'h' => ['HighTask', 'rel'], 'fin' => ['Done/Undone Date', 'time']],
+    'habits' => ['name' => ['Name', 'title'], 'st' => ['Progress', 'status'], 'inv' => ['Invest/Spend', 'multi']],
+    'tasks' => ['name' => ['Name', 'title'], 'at' => ['Date', 'time'], 'st' => ['Progress', 'status'], 'h' => ['HighTask', 'rel'], 'fin' => ['Done/Undone Date', 'time'], 'inv' => ['Invest/Spend', 'multi']],
 ];
 
 function toNotion(string $sec, array $p): array {
@@ -191,16 +194,28 @@ function toNotion(string $sec, array $p): array {
 }
 
 function save(string $sec, string $id, array $patch): array {
-    notion('PATCH', "/pages/$id", ['properties' => toNotion($sec, $patch)]);
+    $props = toNotion($sec, $patch);
+    notion('PATCH', "/pages/$id", ['properties' => $props]);
+    if ($sec === 'habits') state(function ($s) use ($id, $props) { // правка не должна откатиться после шаблона
+        foreach ($s['jobs'] ?? [] as $i => $j) if ($j['op'] === 'fix' && $j['id'] === $id) $s['jobs'][$i]['props'] = $props + $j['props'];
+        return $s;
+    });
     $row = array_merge(cache()[$sec][$id] ?? ['id' => $id], $patch);
     put($sec, $id, $row);
     return $row;
 }
 
-function add(string $sec, array $row, ?string $icon = null): array {
+function template(): array { return ['type' => 'template_id', 'template_id' => cfg()['TEMPLATE'] ?? TEMPLATE, 'timezone' => tz()->getName()]; }
+
+function add(string $sec, array $row, ?string $icon = null, bool $tpl = false): array {
     $b = ['parent' => ['type' => 'data_source_id', 'data_source_id' => ds(isset(DS[$sec]) ? $sec : 'kaizen')], 'properties' => toNotion($sec, $row)];
     if ($icon) $b['icon'] = ['type' => 'emoji', 'emoji' => $icon];
-    $p = notion('POST', '/pages', $b);
+    try { $p = notion('POST', '/pages', $tpl ? $b + ['template' => template()] : $b); }
+    catch (RuntimeException $e) {
+        if (!$tpl || !preg_match('/: 40[04]/', $e->getMessage())) throw $e;
+        logErr($e); // шаблон удалили: создаём без него
+        $p = notion('POST', '/pages', $b);
+    }
     $row = ['id' => str_replace('-', '', $p['id']), 'url' => $p['url'] ?? '', 'born' => time()] + $row;
     put($sec, $row['id'], $row);
     return $row;
@@ -449,8 +464,20 @@ function tasksOf(string $h): array {
     usort($t, fn($a, $b) => [$a['at'] ?? PHP_INT_MAX, $a['name']] <=> [$b['at'] ?? PHP_INT_MAX, $b['name']]);
     return $t;
 }
+/** «Медитация (5)» → «Медитация» */
+function bareName(string $n): string { return trim(preg_replace('/\s*\(\d+\)$/u', '', $n)) ?: $n; }
+
+/** Варианты Invest/Spend прямо из Kaizen DB: добавишь новый в Notion — появится и здесь. */
+function investOptions(int $now): array {
+    $o = cache()['inv'] ?? null;
+    if ($o && $o['at'] > $now - 3600) return $o['list'];
+    try { $l = array_column(notion('GET', '/data_sources/' . ds('kaizen'))['properties']['Invest/Spend']['multi_select']['options'] ?? [], 'name'); }
+    catch (RuntimeException $e) { if (!$o) throw $e; logErr($e); return $o['list']; }
+    cache(function ($c) use ($l, $now) { $c['inv'] = ['at' => $now, 'list' => $l]; return $c; });
+    return $l;
+}
 function isOpen(array $t): bool { return !in_array($t['st'], ['Done', 'Done Week', 'Undone'], true); }
-function jobsLeft(string $h, string $op = ''): int { return count(array_filter(state()['jobs'] ?? [], fn($j) => $j['h'] === $h && ($op === '' || $j['op'] === $op))); }
+function jobsLeft(string $h, string $op = ''): int { return count(array_filter(state()['jobs'] ?? [], fn($j) => $j['h'] === $h && ($op === '' ? $j['op'] !== 'fix' : $j['op'] === $op))); }
 
 function habitStats(array $tasks, int $now): array {
     $r = ['all' => count($tasks), 'done' => 0, 'due' => 0, 'dueOk' => 0, 'fail' => 0, 'streak' => 0, 'best' => 0, 'last' => null, 'next' => null, 'late' => []];
@@ -497,6 +524,11 @@ function habitCard(string $id, int $now): array {
         $l[] = "📈 По плану на сегодня: {$s['due']}, сделано: {$s['dueOk']}" . ($gap ? " (отстаёшь на $gap)" : ' — точно по плану');
         $l[] = "🔥 Серия: {$s['streak']} · 🏆 лучшая: {$s['best']}";
     }
+    $tn = $ts ? bareName($ts[0]['name']) : '';
+    if ($tn !== '' && $tn !== $h['name']) $l[] = '📝 Задачи: ' . esc($tn);
+    $ti = $ts ? ($ts[0]['inv'] ?? []) : [];
+    $hi = $h['inv'] ?? [];
+    if ($hi || $ti) $l[] = '💎 ' . ($hi === $ti || !$ts ? esc(implode(', ', $hi)) : 'Проект: ' . esc(implode(', ', $hi) ?: '—') . "\n💎 Задачи: " . esc(implode(', ', $ti) ?: '—'));
     if ($s['next']) $l[] = '➡️ Следующая: ' . ($s['next']['dt'] ? humanWhen($s['next']['at'], $now) : dm(dayKey($s['next']['at'])));
     if ($s['last']) $l[] = '🏁 По плану до ' . loc($s['last'])->format('d.m.Y');
     if ($wait) $l[] = "\n⏳ Записываю в Notion, осталось: $wait";
@@ -506,8 +538,10 @@ function habitCard(string $id, int $now): array {
     foreach (array_chunk($late, 2) as $c) $k[] = array_map(fn($t) => btn('▫️ ' . ($t['dt'] ? loc($t['at'])->format('d.m H:i') : dm(dayKey($t['at']))), 'h:t:' . $t['id']), $c);
     if ($s['next'] && !$late && dayKey($s['next']['at']) === dayKey($now)) $k[] = [btn('✅ Сделал следующую раньше', 'h:t:' . $s['next']['id'])];
     $k[] = [btn('📊 График', "h:h:$id"), btn($h['st'] === 'Paused' ? '▶️ Продолжить' : '⏸ Пауза', "h:a:$id")];
-    $k[] = [btn('⏰ Время', "h:times:$id"), btn('➕ Повторения', "h:more:$id"), btn('✏️ Имя', "h:name:$id")];
+    $k[] = [btn('⏰ Время', "h:times:$id"), btn('➕ Повторения', "h:more:$id"), btn('💎 Invest/Spend', "h:inv:$id")];
+    $k[] = [btn('✏️ Имя проекта', "h:name:$id"), btn('📝 Имя задач', "h:tname:$id")];
     $k[] = [btn('⏩ Сдвинуть план на сегодня', "h:p:$id")];
+    $k[] = [btn('📄 Применить ProjectTemplate', "h:tpl:$id")];
     $k[] = [btn('🏁 Завершить', "h:f:$id"), btn('🗑 Удалить', "h:x:$id")];
     $k[] = [['text' => '🔗 Notion', 'url' => $h['url']], btn('« К списку', 'h:l')];
     return [implode("\n", $l), kb($k)];
@@ -568,7 +602,8 @@ function taskMsg(string $id, int $now): array {
     $all = tasksOf($t['h']);
     $s = habitStats($all, $now);
     $n = array_search($id, array_column($all, 'id'), true) + 1;
-    $l = ['🔁 <b>' . esc($h['name']) . '</b>', "Повторение $n из " . count($all) . ($t['at'] && dayKey($t['at']) !== dayKey($now) ? ' · ' . dm(dayKey($t['at'])) : '')];
+    $nm = bareName($t['name']);
+    $l = ['🔁 <b>' . esc($nm) . '</b>' . ($nm !== $h['name'] ? "\n<i>" . esc($h['name']) . '</i>' : ''), "Повторение $n из " . count($all) . ($t['at'] && dayKey($t['at']) !== dayKey($now) ? ' · ' . dm(dayKey($t['at'])) : '')];
     if (!isOpen($t)) {
         $l[] = ($t['st'] === 'Undone' ? '❌ Не сделано' : '✅ Сделано') . "\n" . bar($s['done'] / max(1, $s['all'])) . " {$s['done']}/{$s['all']}" . ($s['streak'] > 1 ? " · 🔥 {$s['streak']}" : '');
         return [implode("\n", $l), kb([[btn('↩️ Отменить', "hu:$id"), btn('Открыть', 'h:v:' . $t['h'])]])];
@@ -588,7 +623,7 @@ function todayItems(int $now): array {
         $it[] = ['at' => $t, 'n' => '💊 ' . $p['name'], 's' => $e === '' ? 0 : ($e === 'Принял' ? 1 : 2), 'cb' => "y:p:$t:{$p['id']}"];
     }
     foreach ($c['tasks'] as $t) if ($t['at'] && dayKey($t['at']) === $day && ($c['habits'][$t['h']]['st'] ?? 'Paused') !== 'Paused')
-        $it[] = ['at' => $t['at'], 'n' => '🔁 ' . $c['habits'][$t['h']]['name'], 's' => isOpen($t) ? 0 : ($t['st'] === 'Undone' ? 2 : 1), 'cb' => 'y:h:' . $t['id']];
+        $it[] = ['at' => $t['at'], 'n' => '🔁 ' . bareName($t['name'] ?: $c['habits'][$t['h']]['name']), 's' => isOpen($t) ? 0 : ($t['st'] === 'Undone' ? 2 : 1), 'cb' => 'y:h:' . $t['id']];
     usort($it, fn($a, $b) => [$a['at'], $a['n']] <=> [$b['at'], $b['n']]);
     return $it;
 }
@@ -729,6 +764,7 @@ function slipDays(string $t, string $today): array {
 // поле => [вопрос, [подпись => значение, ...]]
 const ASK = [
     'name' => ['Как назвать?', []],
+    'tname' => ["Как назвать сами задачи? Номер добавлю в конце: «Медитация (1)»", ['Как проект' => '-']],
     'cstart' => ['С какого дня считать? Можно написать дату: 12.12 или 12.12.2026', ['Сегодня' => 'сегодня', 'Вчера' => 'вчера']],
     'mode' => ["Что делать со стриком после срыва?\n\n<b>Строгий</b> — считать заново\n<b>Мягкий</b> — вычесть один день и считать дальше", ['Строгий' => 'строгий', 'Мягкий' => 'мягкий']],
     'goal' => ['Какая цель в днях? Можно написать своё число', ['7' => '7', '30' => '30', '90' => '90', '365' => '365', 'Без цели' => '-']],
@@ -743,7 +779,7 @@ const ASK = [
     'count' => ['Сколько повторений? Можно написать своё число', ['10' => '10', '21' => '21', '30' => '30', '60' => '60', '90' => '90']],
     'more' => ['Сколько повторений добавить?', ['5' => '5', '10' => '10', '30' => '30']],
 ];
-const FLOWS = ['c' => ['name', 'cstart', 'mode', 'goal'], 'p' => ['name', 'dose', 'times', 'freq', 'len', 'rest', 'cycles', 'start', 'ok'], 'h' => ['name', 'count', 'times', 'freq', 'start', 'ok']];
+const FLOWS = ['c' => ['name', 'cstart', 'mode', 'goal'], 'p' => ['name', 'dose', 'times', 'freq', 'len', 'rest', 'cycles', 'start', 'ok'], 'h' => ['name', 'tname', 'inv', 'count', 'times', 'freq', 'start', 'ok']];
 
 /** Ответ на вопрос → изменения полей. */
 function readAnswer(string $f, string $t, int $now): array {
@@ -752,6 +788,7 @@ function readAnswer(string $f, string $t, int $now): array {
     $today = dayKey($now);
     switch ($f) {
         case 'name': if ($t === '' || $t[0] === '/') throw new SpecError('Напиши название'); return ['name' => mb_substr($t, 0, 100)];
+        case 'tname': if ($t === '') throw new SpecError('Напиши название'); return ['tname' => $none ? '' : mb_substr($t, 0, 90)];
         case 'cstart': $d = nearDate($t, $today); if ($d > $today) throw new SpecError('Дата должна быть не позже сегодняшней'); return ['start' => $d];
         case 'mode': $m = mb_strtolower($t); if (!in_array($m, ['строгий', 'мягкий'], true)) throw new SpecError('Выбери кнопкой'); return ['soft' => $m === 'мягкий'];
         case 'goal': return ['goal' => $none ? null : pDays($t)];
@@ -775,14 +812,49 @@ function readAnswer(string $f, string $t, int $now): array {
 
 function flowSet(?array $f): void { state(function ($s) use ($f) { if ($f) $s['flow'] = $f; else unset($s['flow']); return $s; }); }
 
+function taskName(array $d): string { return ($d['tname'] ?? '') !== '' ? $d['tname'] : $d['name']; }
+function invText(array $d): string {
+    if (!$d['inv'] && !$d['tinv']) return '';
+    if ($d['inv'] === $d['tinv']) return "\n💎 " . esc(implode(', ', $d['inv']));
+    return "\n💎 Проект: " . esc(implode(', ', $d['inv']) ?: '—') . "\n💎 Задачи: " . esc(implode(', ', $d['tinv']) ?: '—');
+}
+
+/** Выбор нескольких вариантов Invest/Spend: сначала для проекта, при желании отдельно для задач. */
+function invAsk(array $f): array {
+    $b = [];
+    foreach ($f['opts'] as $i => $n) $b[] = btn((in_array($n, $f['sel'], true) ? '✅ ' : '') . $n, "f:#$i");
+    $k = array_chunk($b, 2);
+    $tasks = isset($f['d']['inv']);
+    $k[] = [btn($f['sel'] ? '➡️ Готово' . ($tasks ? '' : ': проекту и задачам') : '➡️ Без Invest/Spend', 'f:#ok')];
+    if (!$tasks && $f['sel']) $k[] = [btn('🔀 Задачам выбрать другое', 'f:#split')];
+    $k[] = [btn('✖️ Отмена', 'f:!')];
+    return [(isset($f['d']['name']) ? '<b>' . esc($f['d']['name']) . "</b>\n\n" : '') . '💎 <b>Invest/Spend ' . ($tasks ? 'для задач' : 'для проекта и задач') . "</b>\n\nМожно выбрать несколько.", kb($k)];
+}
+
+/** true — выбор закончен, ответ в $f['d']. */
+function invInput(array &$f, string $v): bool {
+    if ($v === '#ok') {
+        if (!isset($f['d']['inv'])) $f['d']['inv'] = $f['sel'];
+        $f['d']['tinv'] = $f['sel'];
+        return true;
+    }
+    if ($v === '#split' && !isset($f['d']['inv'])) { $f['d']['inv'] = $f['sel']; $f['sel'] = []; return false; }
+    $n = preg_match('/^#(\d+)$/', $v, $m) ? ($f['opts'][(int) $m[1]] ?? null) : null;
+    if ($n === null) throw new SpecError('Выбери кнопками');
+    // порядок как в Notion
+    $f['sel'] = array_values(array_filter($f['opts'], fn($o) => ($o === $n) !== in_array($o, $f['sel'], true)));
+    return false;
+}
+
 function flowAsk(array $f, int $now): array {
     $step = $f['step'];
+    if ($step === 'inv') return invAsk($f);
     if ($step === 'ok') {
         $d = $f['d'];
         if ($f['k'] === 'p') $t = '<b>💊 ' . esc($d['name']) . "</b>\n" . planText($d) . "\n📌 Начало " . dmy($d['start']);
         else {
             $sl = planSlots($d['count'], $d['times'], $d['every'], $d['days'], max($d['start'], dayKey($now)), $now);
-            $t = '<b>🔁 ' . esc($d['name']) . "</b>\n" . plural($d['count'], 'повторение', 'повторения', 'повторений') . "\n⏰ " . implode(', ', array_map('hm', $d['times'])) . ' · ' . freqText($d['every'], $d['days'])
+            $t = '<b>🔁 ' . esc($d['name']) . "</b>\n📝 Задачи: " . esc(taskName($d)) . ' (1), (2)…' . invText($d) . "\n" . plural($d['count'], 'повторение', 'повторения', 'повторений') . "\n⏰ " . implode(', ', array_map('hm', $d['times'])) . ' · ' . freqText($d['every'], $d['days'])
                 . "\n📆 " . loc($sl[0])->format('d.m.Y') . ' — ' . loc(end($sl))->format('d.m.Y') . "\n\nСоздам проект в Kaizen и по задаче на каждое повторение.";
         }
         return [$t . "\n\nВсё верно?", kb([[btn('✅ Создать', 'f:ok'), btn('✖️ Отмена', 'f:!')]])];
@@ -804,8 +876,16 @@ function flowInput(string $v, int $now): array {
         flowSet(null);
         return !empty($f['id']) ? cardOf($k, $f['id'], $now) : sectionOf($k, $now);
     }
+    if ($v !== '' && $v[0] === '#' && $f['step'] !== 'inv') throw new SpecError('Этот вопрос уже неактуален');
+    if ($f['step'] === 'inv' && !invInput($f, $v)) { flowSet($f); return invAsk($f); }
     if (!empty($f['id'])) { // правка одного поля
         $id = $f['id'];
+        if ($f['step'] === 'inv') {
+            if (jobsLeft($id, 'add')) throw new SpecError('Задачи ещё создаются. Попробуй через пару минут');
+            flowSet(null);
+            save('habits', $id, ['inv' => $f['d']['inv']]);
+            return cardOf('h', $id, $now, '💎 Изменено' . editTasks($id, fn($t, $i) => ['inv' => $f['d']['tinv']]));
+        }
         if ($f['step'] === 'slip') {
             $c = item('counters', $id);
             $days = array_diff(slipDays($v, dayKey($now)), slips($c, dayKey($now)));
@@ -828,12 +908,13 @@ function flowInput(string $v, int $now): array {
         flowSet(null);
         return create($k, $f['d'], $now);
     }
-    $f['d'] = array_merge($f['d'], readAnswer($f['step'], $v, $now));
+    if ($f['step'] !== 'inv') $f['d'] = array_merge($f['d'], readAnswer($f['step'], $v, $now));
     $steps = FLOWS[$k];
     $i = array_search($f['step'], $steps, true) + 1;
     while (isset($steps[$i]) && (($steps[$i] === 'rest' && empty($f['d']['len'])) || ($steps[$i] === 'cycles' && empty($f['d']['rest'])))) $i++;
     if (!isset($steps[$i])) { flowSet(null); return create($k, $f['d'], $now); }
     $f['step'] = $steps[$i];
+    if ($f['step'] === 'inv') $f += ['opts' => investOptions($now), 'sel' => []];
     flowSet($f);
     return flowAsk($f, $now);
 }
@@ -841,21 +922,41 @@ function flowInput(string $v, int $now): array {
 function create(string $k, array $d, int $now): array {
     if ($k === 'c') return cardOf('c', add('counters', $d + ['record' => 0, 'on' => true])['id'], $now, '✅ Создано');
     if ($k === 'p') return cardOf('p', add('pills', $d + ['len' => null, 'rest' => 0, 'cycles' => null, 'on' => true, 'end' => null, 'next' => null])['id'], $now, '✅ Создано');
-    $h = add('habits', ['name' => $d['name'], 'st' => 'In process (I am)'], '🔁');
+    $h = add('habits', ['name' => $d['name'], 'st' => 'In process (I am)', 'inv' => $d['inv']], '🔁', true);
     setPlan($h['id'], ['times' => $d['times'], 'every' => $d['every'], 'days' => $d['days']]);
-    addTasks($h, planSlots($d['count'], $d['times'], $d['every'], $d['days'], max($d['start'], dayKey($now)), $now), 0);
+    addTasks($h['id'], taskName($d), $d['tinv'], planSlots($d['count'], $d['times'], $d['every'], $d['days'], max($d['start'], dayKey($now)), $now), 0);
+    // Шаблон применяется в фоне и может перезаписать свойства: в конце ставим свои ещё раз
+    pushJobs([['op' => 'fix', 'h' => $h['id'], 'id' => $h['id'], 'after' => $now + 45, 'props' => toNotion('habits', ['name' => $d['name'], 'st' => 'In process (I am)', 'inv' => $d['inv']])]]);
     return cardOf('h', $h['id'], $now, '✅ Создано. Задачи появятся в Kaizen за минуту-две');
 }
 
-function addTasks(array $h, array $sl, int $n): void {
+function addTasks(string $h, string $name, array $inv, array $sl, int $n): void {
     $jobs = [];
-    foreach ($sl as $i => $t) $jobs[] = ['op' => 'add', 'h' => $h['id'], 'name' => $h['name'] . ' (' . ($n + $i + 1) . ')', 'at' => $t];
+    foreach ($sl as $i => $t) $jobs[] = ['op' => 'add', 'h' => $h, 'name' => $name . ' (' . ($n + $i + 1) . ')', 'at' => $t, 'inv' => $inv];
     pushJobs($jobs);
+}
+
+/** Меняет поля у всех задач привычки; в Notion записывает в фоне. $patch($задача, $номер) → изменения. */
+function editTasks(string $id, callable $patch): string {
+    $jobs = [];
+    foreach (tasksOf($id) as $i => $t) {
+        $p = array_filter($patch($t, $i + 1), fn($v, $k) => ($t[$k] ?? null) !== $v, ARRAY_FILTER_USE_BOTH);
+        if (!$p) continue;
+        put('tasks', $t['id'], $p + $t);
+        $jobs[] = ['op' => 'prop', 'h' => $id, 'id' => $t['id'], 'p' => $p];
+    }
+    pushJobs($jobs);
+    return $jobs ? '. Задачи в Kaizen обновятся за минуту-две' : '';
 }
 
 function habitEdit(string $id, array $a, int $now): array {
     $h = item('habits', $id);
     if (isset($a['name'])) { save('habits', $id, $a); return cardOf('h', $id, $now, '✏️ Изменено'); }
+    if (isset($a['tname'])) {
+        if (jobsLeft($id, 'add')) throw new SpecError('Задачи ещё создаются. Попробуй через пару минут');
+        $n = $a['tname'] !== '' ? $a['tname'] : $h['name'];
+        return cardOf('h', $id, $now, '📝 Изменено' . editTasks($id, fn($t, $i) => ['name' => $n . ' (' . (preg_match('/\((\d+)\)$/', $t['name'], $m) ? $m[1] : $i) . ')']));
+    }
     $p = habitPlan($id);
     if (isset($a['times'])) {
         setPlan($id, ['times' => $a['times']] + $p);
@@ -868,7 +969,9 @@ function habitEdit(string $id, array $a, int $now): array {
     $ends = array_merge([$now], array_column($ts, 'at'), array_column(array_filter(state()['jobs'] ?? [], fn($j) => $j['h'] === $id && $j['op'] === 'add'), 'at'));
     $last = max($ends);
     // считаем от последнего дня, чтобы «через день» не сбилось
-    addTasks($h, planSlots($a['more'], $p['times'], $p['every'], $p['days'], dayKey($last), $last), $n);
+    $w = array_values(array_filter(state()['jobs'] ?? [], fn($j) => $j['h'] === $id && $j['op'] === 'add'));
+    $one = $ts[0] ?? $w[0] ?? ['name' => $h['name'], 'inv' => $h['inv'] ?? []]; // новые задачи такие же, как прежние
+    addTasks($id, bareName($one['name']), $one['inv'] ?? [], planSlots($a['more'], $p['times'], $p['every'], $p['days'], dayKey($last), $last), $n);
     return cardOf('h', $id, $now, '➕ Добавляю повторения');
 }
 
@@ -924,6 +1027,7 @@ function trackUpdate(?array $cb, string $text, ?array $msg, int $chat, int $now)
 
 function ask(string $k, string $step, ?string $id, int $now): array {
     $f = ['k' => $k, 'step' => $step, 'd' => [], 'id' => $id, 'at' => $now];
+    if ($step === 'inv') $f += ['opts' => investOptions($now), 'sel' => item('habits', $id)['inv'] ?? []];
     flowSet($f);
     return flowAsk($f, $now);
 }
@@ -988,7 +1092,7 @@ function trackButton(string $d, int $chat, int $now, int $mid, string &$note): ?
         return null;
     }
     if ($act === 'h') { sendChart($chat, $x === 'c' ? chartCounter($id, $now) : ($x === 'p' ? chartPill($id, $now) : chartHabit($id, $now))); return null; }
-    if (isset(ASK[$act])) return ask($x, $act, $id, $now);
+    if (isset(ASK[$act]) || $act === 'inv') return ask($x, $act, $id, $now);
 
     if ($x === 'c') {
         if ($act === 'al') return countersView($now, true);
@@ -1035,6 +1139,11 @@ function trackButton(string $d, int $chat, int $now, int $mid, string &$note): ?
         if (jobsLeft($id, 'add')) throw new SpecError('Задачи ещё создаются. Попробуй через пару минут');
         $n = count(array_filter(tasksOf($id), 'isOpen'));
         return ["⏩ Перенести все невыполненные задачи ($n) вперёд, начиная с сегодня?\n\nКоличество повторений не изменится, сдвинутся даты в Kaizen.", kb([[btn('Да, сдвинуть', "h:py:$id"), btn('Отмена', "h:v:$id")]])];
+    }
+    if ($act === 'tpl') return ["📄 Добавить на страницу проекта содержимое шаблона <b>ProjectTemplate</b>?\n\nОно встанет после того, что там уже есть. Новые привычки получают шаблон сами, повторно применять его не нужно.", kb([[btn('Да, применить', "h:ty:$id"), btn('Отмена', "h:v:$id")]])];
+    if ($act === 'ty') {
+        pushJobs([['op' => 'tpl', 'h' => $id, 'id' => $id]]);
+        $note = 'Применяю, займёт минуту-две';
     }
     if ($act === 'py') $note = 'Переношу: ' . replan($id, $now);
     if ($act === 'f') return ['🏁 Завершить «' . esc($h['name']) . '»?' . "\n\nПроект получит статус Done, а невыполненные задачи уйдут в корзину Notion.", kb([[btn('Да, завершить', "h:fy:$id"), btn('Отмена', "h:v:$id")]])];
@@ -1178,9 +1287,19 @@ function weekly(int $chat, int $now): void {
 function runJobs(float $until): void {
     $fail = 0;
     while (($j = (state()['jobs'] ?? [])[0] ?? null) && microtime(true) < $until) {
+        if (($j['after'] ?? 0) > time()) return;
         try {
-            if ($j['op'] === 'add') add('tasks', ['h' => $j['h'], 'name' => $j['name'], 'at' => $j['at'], 'dt' => true, 'st' => 'Not started']);
+            if ($j['op'] === 'add') add('tasks', ['h' => $j['h'], 'name' => $j['name'], 'at' => $j['at'], 'dt' => true, 'st' => 'Not started', 'inv' => $j['inv'] ?? []]);
             elseif ($j['op'] === 'date') notion('PATCH', '/pages/' . $j['id'], ['properties' => toNotion('tasks', ['at' => $j['at']])]);
+            elseif ($j['op'] === 'fix') notion('PATCH', '/pages/' . $j['id'], ['properties' => $j['props']]);
+            elseif ($j['op'] === 'tpl') {
+                $x = notion('GET', '/pages/' . $j['id'])['properties'];
+                $keep = nProps(['Name' => ['title', pText($x, 'Name')], 'Type' => ['multi', array_column($x['Type']['multi_select'] ?? [], 'name')],
+                    'Progress' => ['status', $x['Progress']['status']['name'] ?? 'In process (I am)'], 'Invest/Spend' => ['multi', pInv($x)]]);
+                notion('PATCH', '/pages/' . $j['id'], ['template' => template()]);
+                pushJobs([['op' => 'fix', 'h' => $j['h'], 'id' => $j['id'], 'after' => time() + 45, 'props' => $keep]]);
+            }
+            elseif ($j['op'] === 'prop') notion('PATCH', '/pages/' . $j['id'], ['properties' => toNotion('tasks', $j['p'])]);
             else notion('PATCH', '/pages/' . $j['id'], ['in_trash' => true]);
         } catch (Throwable $e) {
             logErr($e);
