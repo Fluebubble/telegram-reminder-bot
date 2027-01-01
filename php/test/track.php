@@ -15,10 +15,11 @@ const SCHEMA = [
     'counters' => ['Name' => 'title', 'Start Date' => 'date', 'Режим' => 'select', 'Цель, дней' => 'number', 'Рекорд' => 'number', 'Progress' => 'status'],
     'pills' => ['Препарат' => 'title', 'Доза' => 'rich_text', 'Время' => 'rich_text', 'Начал' => 'date', 'Приём, дней' => 'number', 'Сколько дней перерыв' => 'number', 'Циклов' => 'number',
         'Каждые N дней' => 'number', 'Дни недели' => 'multi_select', 'Активно' => 'checkbox', 'Когда закончить' => 'date', 'Когда начать следующий прием' => 'date', 'Закончил' => 'date'],
+    'dates' => ['Событие' => 'title', 'Дата' => 'date', 'Повтор' => 'select', 'Напомнить' => 'multi_select'],
     'log' => ['Запись' => 'title', 'Событие' => 'select', 'Дата' => 'date', 'Счётчик' => 'relation', 'Препарат' => 'relation'],
     'kaizen' => ['Name' => 'title', 'Type' => 'multi_select', 'Progress' => 'status', 'Date' => 'date', 'HighTask' => 'relation', 'Done/Undone Date' => 'date', 'Invest/Spend' => 'multi_select'],
 ];
-$db = ['counters' => [], 'pills' => [], 'log' => [], 'kaizen' => [], 'rem' => []];
+$db = ['counters' => [], 'pills' => [], 'log' => [], 'kaizen' => [], 'dates' => [], 'rem' => []];
 $sent = []; $seq = 0; $down = false; $clock = '2026-12-01T00:00:00.000Z'; $calls = 0; $tpl = 0; $noTpl = false;
 function pg($id, $p, $born) {
     foreach ($p as &$v) foreach (['title', 'rich_text'] as $k) if (isset($v[$k])) foreach ($v[$k] as &$t) $t['plain_text'] = $t['text']['content'];
@@ -40,7 +41,7 @@ function match_f($f, $p) {
 function checkProps($ds, $props) {
     $s = array_search($ds, DS, true);
     if (!$s) return;
-    foreach ($props as $name => $v) { ok((SCHEMA[$s][$name] ?? null) === key($v), "поле $s.$name"); ok(!isset($v['select']) || $v['select'] === null || in_array($v['select']['name'], ['Строгий', 'Мягкий', 'Срыв', 'Принял', 'Пропустил'], true), 'опция'); }
+    foreach ($props as $name => $v) { ok((SCHEMA[$s][$name] ?? null) === key($v), "поле $s.$name"); ok(!isset($v['select']) || $v['select'] === null || in_array($v['select']['name'], ['Строгий', 'Мягкий', 'Срыв', 'Принял', 'Пропустил', 'Каждую неделю', 'Каждый месяц', 'Каждый год'], true), 'опция'); }
 }
 function checkTg($m, $b) {
     $t = $b['text'] ?? '';
@@ -107,12 +108,23 @@ $sl = planSlots(60, [540], 1, [], '2027-01-01', at('2027-01-01', 600));
 ok(count($sl) === 60 && dayKey($sl[0]) === '2027-01-02' && loc(end($sl))->format('H:i') === '09:00' && dayKey(end($sl)) === '2027-03-02', '60 повторений');
 ok(array_map('dayKey', planSlots(3, [540], 1, [0, 2], '2027-01-01', 0)) === ['2027-01-04', '2027-01-06', '2027-01-11'], 'по дням недели');
 
+// ---------- Обратный отсчёт: разбор дат ----------
+$N = at('2027-01-02', 60); // суббота 01:00
+$W = function ($t) use ($N) { $r = parseWhen($t, $N); return loc($r['at'])->format($r['dt'] ? 'Y-m-d H:i' : 'Y-m-d'); };
+foreach (['25.03.2027 18:30' => '2027-03-25 18:30', '25.03' => '2027-03-25', '1.1' => '2028-01-01', '25 марта' => '2027-03-25', '9 мая 2028 г. в 10:00' => '2028-05-09 10:00', 'завтра 18:00' => '2027-01-03 18:00',
+    'в пятницу 19:00' => '2027-01-08 19:00', 'сб' => '2027-01-09', 'среду' => '2027-01-06', 'через 100 дней' => '2027-04-12', 'через неделю' => '2027-01-09', 'через 2 месяца' => '2027-03-02', 'через год' => '2028-01-02',
+    'через 2 ч 30 мин' => '2027-01-02 03:30', 'через 1 день и 2 часа' => '2027-01-03 03:00', 'через 90 минут' => '2027-01-02 02:30', 'через 3 дня в 18:00' => '2027-01-05 18:00', '00:30' => '2027-01-03 00:30', '18:30' => '2027-01-02 18:30', 'сегодня' => '2027-01-02'] as $a => $b) ok($W((string) $a) === $b, "дата «{$a}» → " . $W((string) $a));
+foreach (['', 'когда-нибудь', '01.01.2027', 'сегодня 00:30', '25:00', '32.01', 'через сто лет назад', 'через 3 попугая', 'через'] as $a) throws(fn() => $W($a), "ошибка: «{$a}»");
+ok(addMonths('2027-01-31', 1) === '2027-02-28' && addMonths('2027-02-28', 1, 31) === '2027-03-31' && addMonths('2027-01-15', -1) === '2026-12-15' && addMonths('2028-02-29', 12) === '2029-02-28', 'месяцы');
+$D = ['dt' => true, 'at' => at('2027-01-05', 125)];
+ok(leftText($D, $N) === '3 дня 1 ч 5 мин' && leftText(['dt' => false] + $D, $N) === '3 дня' && leftText($D, $D['at'] - 90) === '1 мин' && leftText($D, $D['at'] + 60) === '🎉 сегодня' && leftText($D, $D['at'] + 2 * 86400) === 'прошло 2 дня', 'осталось: ' . leftText($D, $N));
+
 // ---------- Счётчики ----------
 $T = at('2027-01-01', 12 * 60);
 $go('/start', $T);
 ok(isset(end($sent)[1]['reply_markup']['keyboard']), 'меню');
-$down = true; $go('🗓 Счётчики', $T); ok(strpos($last(), '/check') !== false, 'понятная ошибка доступа'); $go('/check', $T); ok(substr_count($last(), '❌') === 5, 'check'); $down = false;
-$go('/check', $T); ok(substr_count($last(), '✅') === 5, 'check ок');
+$down = true; $go('🗓 Счётчики', $T); ok(strpos($last(), '/check') !== false, 'понятная ошибка доступа'); $go('/check', $T); ok(substr_count($last(), '❌') === 6, 'check'); $down = false;
+$go('/check', $T); ok(substr_count($last(), '✅') === 6, 'check ок');
 $go('🗓 Счётчики', $T); ok(strpos($last(), 'Пока пусто') !== false, 'пусто');
 $press('c:new', $T); $go('Не курю <x>', $T); $go('чушь', $T); ok(strpos($last(), '🤔') !== false, 'переспрашивает');
 $go('01.12', $T); $press('f:строгий', $T); $press('f:30', $T);
@@ -199,6 +211,23 @@ $press('h:new', $q); $go('Бег', $q); $press('f:-', $q); $press('f:#ok', $q); 
 $run = array_key_last(cache()['habits']); ok(count(tasksOf($run)) === 10 && tasksOf($run)[0]['name'] === 'Бег (1)' && $inv($run) === [], 'бег создан'); $press("h:xy:$run", $q); trackTick($q + 360);
 $press("h:tpl:$h", $q); $press("h:ty:$h", $q); trackTick($q + 400); ok($tpl === 3 && $db['kaizen'][$h]['properties']['Name']['title'][0]['plain_text'] === 'ProjectTemplate', 'шаблон на готовый проект');
 $ready(); trackTick($q + 460); ok($db['kaizen'][$h]['properties']['Name']['title'][0]['plain_text'] === 'Медитация 60д' && array_column($db['kaizen'][$h]['properties']['Type']['multi_select'], 'name') === ['Project', 'Habit'], 'свойства сохранились');
+
+// ---------- Обратный отсчёт: бот ----------
+$clock = '2026-12-01T00:00:00.000Z';
+$go('⏳ Отсчёт', $q); ok(strpos($last(), 'Пока пусто') !== false, 'отсчёт пуст');
+$press('d:new', $q); $go('Отпуск', $q); $go('01.01.2020', $q); ok(strpos($last(), 'уже прошла') !== false, 'прошлая дата'); $go('10.01.2027 18:30', $q); $press('f:-', $q);
+ok(state()['flow']['sel'] === ['За день', 'В момент события'], 'напоминания по умолчанию'); $press('f:#3', $q); $press('f:#ok', $q);
+$d1 = $first('dates'); ok(strpos($last(), '5 дней 6 ч 50 мин') !== false && strpos($last(), 'за день, за час, в момент события') !== false, 'карточка отсчёта: ' . $last());
+ok($db['dates'][$d1]['properties']['Дата']['date']['start'] === '2027-01-10T18:30:00', 'время в Notion');
+$ev = at('2027-01-10', 1110); foreach ([$ev - 86400, $ev - 3600, $ev, $ev + 60] as $x) trackTick($x);
+ok($count('осталось 1 день 0 ч 0 мин') === 1 && $count('осталось 1 ч 0 мин') === 1 && $count('время пришло') === 1, 'три напоминания');
+$press('d:new', $q); $go('Аренда', $q); $go('31.01', $q); $press('f:m', $q); ok(state()['flow']['sel'] === ['За день'], 'без времени'); $press('f:#4', $q); $press('f:#ok', $q); $d2x = array_key_last(cache()['dates']);
+ok($db['dates'][$d2x]['properties']['Дата']['date'] === ['start' => '2027-01-31'] && cache()['dates'][$d2x]['repeat'] === 'Каждый месяц', 'только дата'); sync('dates', $q + 1000); ok(!cache()['dates'][$d2x]['dt'] && dayKey(cache()['dates'][$d2x]['at']) === '2027-01-31', 'прочиталась обратно');
+trackTick(at('2027-01-31', 540)); ok($count('Аренда</b>: сегодня') === 1, 'в 09:00'); trackTick(at('2027-02-01', 1)); ok(dayKey(cache()['dates'][$d2x]['at']) === '2027-02-28', 'перенос на 28 февраля'); trackTick(at('2027-03-01', 1)); ok(dayKey(cache()['dates'][$d2x]['at']) === '2027-03-31', 'и снова на 31 марта');
+$press("d:notify:$d1", $q); $press('f:#0', $q); $press('f:#ok', $q); $press("d:repeat:$d1", $q); $press('f:y', $q); $press("d:when:$d1", $q); $go('через 100 дней', $q); $press("d:name:$d1", $q); $go('Море', $q);
+ok(strpos($last(), 'Море') !== false && strpos($last(), '100 дней') !== false && strpos($last(), '14 недель и 2 дня') !== false && strpos($last(), 'Каждый год') !== false && strpos($last(), 'за месяц') !== false, 'правка отсчёта: ' . $last());
+$go('📅 Сегодня', $q); ok(strpos($last(), '⏳ Осталось') !== false && strpos($last(), 'Море — 100 дней') !== false, 'отсчёт на экране «Сегодня»');
+$press("d:x:$d2x", $q); $press("d:xy:$d2x", $q); ok(!isset($db['dates'][$d2x]) && strpos($last(), 'Аренда') === false, 'удалил отсчёт'); ok($count('появился раздел') === 1, 'меню показано один раз');
 
 // ---------- Сегодня, статистика, сводка ----------
 $y = at('2027-01-05', 1210); $go('📅 Сегодня', $y); ok(strpos($last(), '🔁 Медитация') !== false && strpos($last(), 'Счётчики') !== false, 'сегодня: ' . $last());

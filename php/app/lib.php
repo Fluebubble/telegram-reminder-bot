@@ -418,8 +418,8 @@ function summary(array $r, ?array $plan, int $now): string {
 }
 
 function menuKb(): array {
-    return ['keyboard' => [[['text' => '📅 Сегодня'], ['text' => '📊 Статистика']], [['text' => '🗓 Счётчики'], ['text' => '💊 Приём']],
-        [['text' => '🔁 Привычки'], ['text' => '🔔 Напоминания']]], 'resize_keyboard' => true, 'is_persistent' => true];
+    return ['keyboard' => [[['text' => '📅 Сегодня'], ['text' => '📊 Статистика']], [['text' => '🗓 Счётчики'], ['text' => '⏳ Отсчёт']],
+        [['text' => '💊 Приём'], ['text' => '🔁 Привычки']], [['text' => '🔔 Напоминания']]], 'resize_keyboard' => true, 'is_persistent' => true];
 }
 function btn(string $t, string $d): array { return ['text' => $t, 'callback_data' => $d]; }
 function kb(array $rows): array { return ['inline_keyboard' => array_values(array_filter($rows))]; }
@@ -436,6 +436,7 @@ function helpText(): string {
         . "<b>Разделы</b> — кнопками внизу экрана:\n"
         . "📅 Сегодня — всё на день, отметки одним нажатием\n"
         . "🗓 Счётчики — сколько дней без чего-то, срывы и рекорды\n"
+        . "⏳ Отсчёт — сколько осталось до события\n"
         . "💊 Приём — курсы с перерывами\n"
         . "🔁 Привычки — проекты Habit из Kaizen\n"
         . "📊 Статистика — графики и настройки\n"
@@ -593,7 +594,7 @@ function tick(int $now): void {
 /** Подключает бота к Telegram, когда в config.php появился (или сменился) токен. */
 function ensureWebhook(int $now = 0): void {
     $c = cfg();
-    $key = hash('sha256', $c['BOT_TOKEN'] . '|' . $c['WEBHOOK_URL'] . '|2');
+    $key = hash('sha256', $c['BOT_TOKEN'] . '|' . $c['WEBHOOK_URL'] . '|3');
     $s = state();
     if (($s['hook'] ?? '') === $key) return;
     $secret = bin2hex(random_bytes(24));
@@ -603,6 +604,7 @@ function ensureWebhook(int $now = 0): void {
         ['command' => 'menu', 'description' => 'Меню'],
         ['command' => 'today', 'description' => 'Сегодня'],
         ['command' => 'counters', 'description' => 'Счётчики дней'],
+        ['command' => 'left', 'description' => 'Обратный отсчёт'],
         ['command' => 'pills', 'description' => 'Приём бадов и таблеток'],
         ['command' => 'habits', 'description' => 'Привычки из Kaizen'],
         ['command' => 'stats', 'description' => 'Статистика и графики'],
@@ -635,3 +637,4 @@ function logErr(Throwable $e): void {
 
 require __DIR__ . '/track.php';
 require __DIR__ . '/chart.php';
+require __DIR__ . '/dates.php';

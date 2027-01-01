@@ -8,7 +8,9 @@ const DS = [
     'pills' => '999e8295-0d75-4640-b9b7-643398d4ffb4',
     'log' => '448c3817-e630-81cf-9096-000bb085aa20',
     'kaizen' => '72055a7a-76bf-48fe-aeba-24c5b125fc95',
+    'dates' => '448c3817-e630-8117-8291-000b91d23648',
 ];
+const SEC = ['c' => 'counters', 'p' => 'pills', 'h' => 'habits', 'd' => 'dates'];
 const TEMPLATE = '581e5dfa67ff4b659befae2d48fc2aae'; // ProjectTemplate в Kaizen DB
 const MILESTONES = [3, 7, 14, 21, 30, 45, 60, 90, 120, 150, 180, 200, 250, 300, 365];
 const NAG = 3600;      // повторить напоминание о приёме через час
@@ -34,7 +36,7 @@ function setting(string $k): bool { return state()['set'][$k] ?? true; }
 // ---------- Копия данных Notion ----------
 
 function cache(?callable $change = null): array {
-    return jsonFile(cfg()['CACHE_FILE'] ?? __DIR__ . '/cache.json', $change) + ['counters' => [], 'pills' => [], 'log' => [], 'habits' => [], 'tasks' => []];
+    return jsonFile(cfg()['CACHE_FILE'] ?? __DIR__ . '/cache.json', $change) + ['counters' => [], 'pills' => [], 'log' => [], 'habits' => [], 'tasks' => [], 'dates' => []];
 }
 
 /** Меняет строку в копии. rev нужен, чтобы параллельная синхронизация не затёрла правку. */
@@ -70,6 +72,11 @@ function rowOf(string $sec, array $p): array {
             'start' => pDay($x, 'Начал'), 'len' => pNum($x, 'Приём, дней') ?: null, 'rest' => pNum($x, 'Сколько дней перерыв') ?: 0, 'cycles' => pNum($x, 'Циклов') ?: null,
             'every' => max(1, pNum($x, 'Каждые N дней') ?? 1), 'days' => $wd, 'on' => (bool) ($x['Активно']['checkbox'] ?? false),
             'end' => pDay($x, 'Когда закончить'), 'next' => pDay($x, 'Когда начать следующий прием')];
+    }
+    if ($sec === 'dates') {
+        $w = $x['Дата']['date']['start'] ?? '';
+        return $r + ['name' => pText($x, 'Событие') ?: 'Без названия', 'dt' => strlen($w) > 10, 'at' => $w === '' ? null : (strlen($w) > 10 ? notionDate($x['Дата']['date']) : at($w, 0)),
+            'repeat' => $x['Повтор']['select']['name'] ?? null, 'notify' => array_column($x['Напомнить']['multi_select'] ?? [], 'name')];
     }
     if ($sec === 'log') return ['id' => $r['id'], 'ev' => $x['Событие']['select']['name'] ?? '', 'at' => notionDate($x['Дата']['date'] ?? null) ?? $r['born'],
         'c' => pRel($x, 'Счётчик'), 'p' => pRel($x, 'Препарат')];
@@ -176,6 +183,7 @@ const FIELDS = [
     'pills' => ['name' => ['Препарат', 'title'], 'dose' => ['Доза', 'text'], 'start' => ['Начал', 'day'], 'len' => ['Приём, дней', 'num'], 'rest' => ['Сколько дней перерыв', 'num'],
         'cycles' => ['Циклов', 'num'], 'every' => ['Каждые N дней', 'num'], 'on' => ['Активно', 'check'], 'end' => ['Когда закончить', 'day'],
         'next' => ['Когда начать следующий прием', 'day'], 'fin' => ['Закончил', 'day']],
+    'dates' => ['name' => ['Событие', 'title'], 'repeat' => ['Повтор', 'select'], 'notify' => ['Напомнить', 'multi']],
     'habits' => ['name' => ['Name', 'title'], 'st' => ['Progress', 'status'], 'inv' => ['Invest/Spend', 'multi']],
     'tasks' => ['name' => ['Name', 'title'], 'at' => ['Date', 'time'], 'st' => ['Progress', 'status'], 'h' => ['HighTask', 'rel'], 'fin' => ['Done/Undone Date', 'time'], 'inv' => ['Invest/Spend', 'multi']],
 ];
@@ -183,7 +191,8 @@ const FIELDS = [
 function toNotion(string $sec, array $p): array {
     $o = [];
     foreach ($p as $k => $v) {
-        if (isset(FIELDS[$sec][$k]) && !($sec === 'counters' && $k === 'on')) $o[FIELDS[$sec][$k][0]] = [FIELDS[$sec][$k][1], $v];
+        if ($sec === 'dates' && $k === 'at') $o['Дата'] = $p['dt'] ? ['time', $v] : ['day', dayKey($v)];
+        elseif (isset(FIELDS[$sec][$k]) && !($sec === 'counters' && $k === 'on')) $o[FIELDS[$sec][$k][0]] = [FIELDS[$sec][$k][1], $v];
         elseif ($k === 'soft') $o['Режим'] = ['select', $v ? 'Мягкий' : 'Строгий'];
         elseif ($k === 'on') $o['Progress'] = ['status', $v ? 'Actual' : 'Not actual'];
         elseif ($k === 'times') $o['Время'] = ['text', implode(', ', array_map('hm', $v))];
@@ -630,7 +639,7 @@ function todayItems(int $now): array {
 
 function dayView(int $now): array {
     $warn = '';
-    foreach ([['counters', 120], ['pills', 120], ['log', 120], ['habits', 300]] as [$s, $age])
+    foreach ([['counters', 120], ['dates', 120], ['pills', 120], ['log', 120], ['habits', 300]] as [$s, $age])
         try { fresh([$s], $now, $age); } catch (Throwable $e) { logErr($e); $warn = "\n\n⚠️ Часть баз недоступна: /check"; }
     $it = todayItems($now);
     $l = ['<b>📅 Сегодня, ' . dm(dayKey($now)) . '</b>', ''];
@@ -661,6 +670,9 @@ function dayView(int $now): array {
     rsort($c);
     if ($c) $l[] = "\n<b>🗓 Счётчики</b>";
     foreach ($c as [$n, $name]) $l[] = esc($name) . ' — ' . daysN($n);
+    $d = array_slice(array_filter(datesSorted($now), fn($x) => $x['at'] !== null && dayKey($x['at']) >= dayKey($now)), 0, 5);
+    if ($d) $l[] = "\n<b>⏳ Осталось</b>";
+    foreach ($d as $x) $l[] = esc($x['name']) . ' — ' . leftText($x, $now);
     return [implode("\n", $l) . $warn, kb(array_merge(array_chunk($k, 2), [[btn('🔄 Обновить', 'm:today')]]))];
 }
 
@@ -710,7 +722,7 @@ function checkView(): string {
     $l = ["<b>Доступ к базам Notion</b>\n"];
     $bad = false;
     foreach ([['Напоминалки', cfg()['NOTION_DATA_SOURCE_ID'], '674e73a0ad4641cb83e687dabc670003'], ['Day Counter', ds('counters'), '674e73a0ad4641cb83e687dabc670003'],
-        ['Журнал бота', ds('log'), '674e73a0ad4641cb83e687dabc670003'], ['Прием бадов и таблеток', ds('pills'), '153c3817e630807abe52e1826296ff9d'],
+        ['Журнал бота', ds('log'), '674e73a0ad4641cb83e687dabc670003'], ['Обратный отсчёт', ds('dates'), '674e73a0ad4641cb83e687dabc670003'], ['Прием бадов и таблеток', ds('pills'), '153c3817e630807abe52e1826296ff9d'],
         ['Kaizen DB', ds('kaizen'), '8aa519d327594c339c41bca59a0eae06']] as [$n, $id, $page]) {
         try { notion('POST', "/data_sources/$id/query", ['page_size' => 1]); $l[] = "✅ $n"; }
         catch (Throwable $e) { $bad = true; $l[] = "❌ $n — <a href=\"https://app.notion.com/p/$page\">открыть страницу</a>"; }
@@ -768,6 +780,8 @@ const ASK = [
     'cstart' => ['С какого дня считать? Можно написать дату: 12.12 или 12.12.2026', ['Сегодня' => 'сегодня', 'Вчера' => 'вчера']],
     'mode' => ["Что делать со стриком после срыва?\n\n<b>Строгий</b> — считать заново\n<b>Мягкий</b> — вычесть один день и считать дальше", ['Строгий' => 'строгий', 'Мягкий' => 'мягкий']],
     'goal' => ['Какая цель в днях? Можно написать своё число', ['7' => '7', '30' => '30', '90' => '90', '365' => '365', 'Без цели' => '-']],
+    'when' => ["Когда событие? Время можно не писать.\n\nПримеры: 25.03.2027 18:30, 25 марта, пятница 19:00, через 100 дней, через 2 ч 30 мин", ['Завтра' => 'завтра', 'Через неделю' => 'через неделю', 'Через месяц' => 'через месяц']],
+    'repeat' => ['Событие повторяется? После него я сам начну новый отсчёт', ['Один раз' => '-', 'Каждую неделю' => 'w', 'Каждый месяц' => 'm', 'Каждый год' => 'y']],
     'slip' => ["Когда был срыв?\n\nМожно написать дату, несколько дат или период: 12.12, 14.12-16.12", ['Сегодня' => 'сегодня', 'Вчера' => 'вчера', 'Позавчера' => 'позавчера']],
     'dose' => ['Доза или комментарий? Например: 1 капсула после еды', ['Пропустить' => '-']],
     'times' => ['Во сколько напоминать? Можно написать несколько: 08:30, 20:00', ['09:00' => '09:00', '21:00' => '21:00', '09:00 и 21:00' => '09:00,21:00', '08, 14 и 20' => '08:00,14:00,20:00']],
@@ -779,7 +793,7 @@ const ASK = [
     'count' => ['Сколько повторений? Можно написать своё число', ['10' => '10', '21' => '21', '30' => '30', '60' => '60', '90' => '90']],
     'more' => ['Сколько повторений добавить?', ['5' => '5', '10' => '10', '30' => '30']],
 ];
-const FLOWS = ['c' => ['name', 'cstart', 'mode', 'goal'], 'p' => ['name', 'dose', 'times', 'freq', 'len', 'rest', 'cycles', 'start', 'ok'], 'h' => ['name', 'tname', 'inv', 'count', 'times', 'freq', 'start', 'ok']];
+const FLOWS = ['d' => ['name', 'when', 'repeat', 'notify'], 'c' => ['name', 'cstart', 'mode', 'goal'], 'p' => ['name', 'dose', 'times', 'freq', 'len', 'rest', 'cycles', 'start', 'ok'], 'h' => ['name', 'tname', 'inv', 'count', 'times', 'freq', 'start', 'ok']];
 
 /** Ответ на вопрос → изменения полей. */
 function readAnswer(string $f, string $t, int $now): array {
@@ -790,6 +804,8 @@ function readAnswer(string $f, string $t, int $now): array {
         case 'name': if ($t === '' || $t[0] === '/') throw new SpecError('Напиши название'); return ['name' => mb_substr($t, 0, 100)];
         case 'tname': if ($t === '') throw new SpecError('Напиши название'); return ['tname' => $none ? '' : mb_substr($t, 0, 90)];
         case 'cstart': $d = nearDate($t, $today); if ($d > $today) throw new SpecError('Дата должна быть не позже сегодняшней'); return ['start' => $d];
+        case 'when': return parseWhen($t, $now);
+        case 'repeat': if (!$none && !isset(REPEATS[$t])) throw new SpecError('Выбери кнопкой'); return ['repeat' => $none ? null : REPEATS[$t]];
         case 'mode': $m = mb_strtolower($t); if (!in_array($m, ['строгий', 'мягкий'], true)) throw new SpecError('Выбери кнопкой'); return ['soft' => $m === 'мягкий'];
         case 'goal': return ['goal' => $none ? null : pDays($t)];
         case 'dose': return ['dose' => $none ? '' : $t];
@@ -849,6 +865,7 @@ function invInput(array &$f, string $v): bool {
 function flowAsk(array $f, int $now): array {
     $step = $f['step'];
     if ($step === 'inv') return invAsk($f);
+    if ($step === 'notify') return notifyAsk($f);
     if ($step === 'ok') {
         $d = $f['d'];
         if ($f['k'] === 'p') $t = '<b>💊 ' . esc($d['name']) . "</b>\n" . planText($d) . "\n📌 Начало " . dmy($d['start']);
@@ -876,8 +893,9 @@ function flowInput(string $v, int $now): array {
         flowSet(null);
         return !empty($f['id']) ? cardOf($k, $f['id'], $now) : sectionOf($k, $now);
     }
-    if ($v !== '' && $v[0] === '#' && $f['step'] !== 'inv') throw new SpecError('Этот вопрос уже неактуален');
+    if ($v !== '' && $v[0] === '#' && !in_array($f['step'], ['inv', 'notify'], true)) throw new SpecError('Этот вопрос уже неактуален');
     if ($f['step'] === 'inv' && !invInput($f, $v)) { flowSet($f); return invAsk($f); }
+    if ($f['step'] === 'notify' && !notifyInput($f, $v)) { flowSet($f); return notifyAsk($f); }
     if (!empty($f['id'])) { // правка одного поля
         $id = $f['id'];
         if ($f['step'] === 'inv') {
@@ -895,11 +913,11 @@ function flowInput(string $v, int $now): array {
             saveRecord($id, $now);
             return cardOf('c', $id, $now, $days ? '📝 Записал. Это одна точка на графике, а не конец пути.' : 'Этот день уже отмечен.');
         }
-        $a = readAnswer($f['step'], $v, $now);
+        $a = $f['step'] === 'notify' ? $f['d'] : readAnswer($f['step'], $v, $now);
         flowSet(null);
         if ($k === 'h') return habitEdit($id, $a, $now);
         if ($k === 'c' && isset($a['start'])) saveRecord($id, $now);
-        save($k === 'c' ? 'counters' : 'pills', $id, $a);
+        save(SEC[$k], $id, $a);
         if ($k === 'p') state(function ($s) use ($id) { unset($s['ph'][$id]); return $s; });
         return cardOf($k, $id, $now, '✏️ Изменено');
     }
@@ -908,18 +926,20 @@ function flowInput(string $v, int $now): array {
         flowSet(null);
         return create($k, $f['d'], $now);
     }
-    if ($f['step'] !== 'inv') $f['d'] = array_merge($f['d'], readAnswer($f['step'], $v, $now));
+    if (!in_array($f['step'], ['inv', 'notify'], true)) $f['d'] = array_merge($f['d'], readAnswer($f['step'], $v, $now));
     $steps = FLOWS[$k];
     $i = array_search($f['step'], $steps, true) + 1;
     while (isset($steps[$i]) && (($steps[$i] === 'rest' && empty($f['d']['len'])) || ($steps[$i] === 'cycles' && empty($f['d']['rest'])))) $i++;
     if (!isset($steps[$i])) { flowSet(null); return create($k, $f['d'], $now); }
     $f['step'] = $steps[$i];
     if ($f['step'] === 'inv') $f += ['opts' => investOptions($now), 'sel' => []];
+    if ($f['step'] === 'notify') $f['sel'] = $f['d']['dt'] ? ['За день', 'В момент события'] : ['За день'];
     flowSet($f);
     return flowAsk($f, $now);
 }
 
 function create(string $k, array $d, int $now): array {
+    if ($k === 'd') return cardOf('d', add('dates', $d)['id'], $now, '✅ Создано');
     if ($k === 'c') return cardOf('c', add('counters', $d + ['record' => 0, 'on' => true])['id'], $now, '✅ Создано');
     if ($k === 'p') return cardOf('p', add('pills', $d + ['len' => null, 'rest' => 0, 'cycles' => null, 'on' => true, 'end' => null, 'next' => null])['id'], $now, '✅ Создано');
     $h = add('habits', ['name' => $d['name'], 'st' => 'In process (I am)', 'inv' => $d['inv']], '🔁', true);
@@ -978,10 +998,10 @@ function habitEdit(string $id, array $a, int $now): array {
 // ---------- Экраны и кнопки ----------
 
 function cardOf(string $k, string $id, int $now, string $note = ''): array {
-    [$t, $b] = $k === 'c' ? counterCard($id, $now) : ($k === 'p' ? pillCard($id, $now) : habitCard($id, $now));
+    [$t, $b] = $k === 'd' ? dateCard($id, $now) : ($k === 'c' ? counterCard($id, $now) : ($k === 'p' ? pillCard($id, $now) : habitCard($id, $now)));
     return [($note ? "$note\n\n" : '') . $t, $b];
 }
-function sectionOf(string $k, int $now): array { return $k === 'c' ? countersView($now) : ($k === 'p' ? pillsView($now) : habitsView($now)); }
+function sectionOf(string $k, int $now): array { return $k === 'd' ? datesView($now) : ($k === 'c' ? countersView($now) : ($k === 'p' ? pillsView($now) : habitsView($now))); }
 
 function say(int $chat, string $t, ?array $k = null): array {
     return tg('sendMessage', ['chat_id' => $chat, 'text' => mb_substr($t, 0, 4000), 'parse_mode' => 'HTML', 'link_preview_options' => ['is_disabled' => true]] + ($k ? ['reply_markup' => $k] : []));
@@ -991,7 +1011,7 @@ function say(int $chat, string $t, ?array $k = null): array {
 function trackUpdate(?array $cb, string $text, ?array $msg, int $chat, int $now): bool {
     if ($cb) {
         $d = $cb['data'] ?? '';
-        if (!preg_match('/^(c|p|h|m|f|y|pt|ps|pu|pa|pz|hd|hx|hu|hz):/', $d)) return false;
+        if (!preg_match('/^(c|p|h|d|m|f|y|pt|ps|pu|pa|pz|hd|hx|hu|hz):/', $d)) return false;
         $mid = $cb['message']['message_id'];
         $note = '';
         try { $v = trackButton($d, $chat, $now, $mid, $note); }
@@ -1004,7 +1024,7 @@ function trackUpdate(?array $cb, string $text, ?array $msg, int $chat, int $now)
         if ($v) tg('editMessageText', ['chat_id' => $chat, 'message_id' => $mid, 'text' => mb_substr($v[0], 0, 4000), 'parse_mode' => 'HTML', 'link_preview_options' => ['is_disabled' => true], 'reply_markup' => $v[1]]);
         return true;
     }
-    $map = ['📅 Сегодня' => 'today', '/today' => 'today', '📊 Статистика' => 'stats', '/stats' => 'stats', '🗓 Счётчики' => 'c', '/counters' => 'c', '💊 Приём' => 'p', '/pills' => 'p',
+    $map = ['📅 Сегодня' => 'today', '/today' => 'today', '📊 Статистика' => 'stats', '/stats' => 'stats', '🗓 Счётчики' => 'c', '/counters' => 'c', '⏳ Отсчёт' => 'd', '/left' => 'd', '💊 Приём' => 'p', '/pills' => 'p',
         '🔁 Привычки' => 'h', '/habits' => 'h', '🔔 Напоминания' => 'list', '/check' => 'check'];
     $s = $map[$text] ?? null;
     if ($s === null) {
@@ -1027,6 +1047,7 @@ function trackUpdate(?array $cb, string $text, ?array $msg, int $chat, int $now)
 
 function ask(string $k, string $step, ?string $id, int $now): array {
     $f = ['k' => $k, 'step' => $step, 'd' => [], 'id' => $id, 'at' => $now];
+    if ($step === 'notify') $f['sel'] = item('dates', $id)['notify'];
     if ($step === 'inv') $f += ['opts' => investOptions($now), 'sel' => item('habits', $id)['inv'] ?? []];
     flowSet($f);
     return flowAsk($f, $now);
@@ -1075,7 +1096,7 @@ function trackButton(string $d, int $chat, int $now, int $mid, string &$note): ?
     if ($act === 'l') return sectionOf($x, $now);
     if ($act === 'new') return ask($x, 'name', null, $now);
     if ($act === 'v') return cardOf($x, $id, $now);
-    $sec = ['c' => 'counters', 'p' => 'pills', 'h' => 'habits'][$x];
+    $sec = SEC[$x];
     if ($act === 'x') {
         $r = item($sec, $id);
         $w = $x === 'h' ? "\n\nВ корзину Notion уйдут проект и все невыполненные задачи. Выполненные останутся." : "\n\nЗапись уйдёт в корзину Notion.";
@@ -1092,8 +1113,9 @@ function trackButton(string $d, int $chat, int $now, int $mid, string &$note): ?
         return null;
     }
     if ($act === 'h') { sendChart($chat, $x === 'c' ? chartCounter($id, $now) : ($x === 'p' ? chartPill($id, $now) : chartHabit($id, $now))); return null; }
-    if (isset(ASK[$act]) || $act === 'inv') return ask($x, $act, $id, $now);
+    if (isset(ASK[$act]) || $act === 'inv' || $act === 'notify') return ask($x, $act, $id, $now);
 
+    if ($x === 'd') return sectionOf('d', $now);
     if ($x === 'c') {
         if ($act === 'al') return countersView($now, true);
         if ($act === 's') return ask('c', 'slip', $id, $now);
@@ -1173,10 +1195,14 @@ function dropOpen(string $h): void {
 function trackTick(int $now): void {
     $chat = (int) (state()['owner'] ?? 0);
     if (!$chat) return;
-    foreach (['remindPills', 'remindTasks', 'remindQueue', 'nagPills', 'daily', 'evening', 'weekly'] as $f) try { $f($chat, $now); } catch (Throwable $e) { logErr($e); }
+    if ((state()['menu'] ?? 0) < 2) { // один раз показываем обновлённое меню
+        state(function ($s) { $s['menu'] = 2; return $s; });
+        try { say($chat, "⏳ В меню появился раздел <b>Отсчёт</b>: сколько осталось до события, вплоть до минуты.", menuKb()); } catch (Throwable $e) { logErr($e); }
+    }
+    foreach (['remindPills', 'remindTasks', 'remindDates', 'remindQueue', 'nagPills', 'daily', 'evening', 'weekly'] as $f) try { $f($chat, $now); } catch (Throwable $e) { logErr($e); }
     try { runJobs(microtime(true) + 35); } catch (Throwable $e) { logErr($e); }
     if (!empty(state()['jobs'])) return; // сначала дописываем, потом читаем
-    foreach (['counters', 'pills', 'log', 'habits'] as $s) try { fresh([$s], $now, 300); } catch (Throwable $e) { logErr($e); }
+    foreach (['counters', 'dates', 'pills', 'log', 'habits'] as $s) try { fresh([$s], $now, 300); } catch (Throwable $e) { logErr($e); }
 }
 
 /** Отмечает ключ и говорит, впервые ли. Защищает от повторных сообщений. */
