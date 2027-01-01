@@ -680,7 +680,7 @@ function checkView(): string {
         try { notion('POST', "/data_sources/$id/query", ['page_size' => 1]); $l[] = "✅ $n"; }
         catch (Throwable $e) { $bad = true; $l[] = "❌ $n — <a href=\"https://app.notion.com/p/$page\">открыть страницу</a>"; }
     }
-    if ($bad) $l[] = "\nНа странице нажми ••• → Connections (Подключения) и добавь интеграцию <b>Notifications Bot</b>. Потом снова /check.";
+    if ($bad) $l[] = "\nНа странице нажми ••• → More → Connections и добавь интеграцию <b>Notifications Bot</b>. Потом снова /check.";
     return implode("\n", $l);
 }
 
