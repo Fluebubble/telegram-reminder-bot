@@ -22,8 +22,10 @@ function cfg(?array $set = null): array {
 function tz(): DateTimeZone { return new DateTimeZone(cfg()['TIMEZONE'] ?? 'Europe/Berlin'); }
 
 /** Читает state.json и, если передана функция, меняет его под блокировкой. */
-function state(?callable $change = null): array {
-    $fh = fopen(cfg()['STATE_FILE'] ?? __DIR__ . '/state.json', 'c+');
+function state(?callable $change = null): array { return jsonFile(cfg()['STATE_FILE'] ?? __DIR__ . '/state.json', $change); }
+
+function jsonFile(string $path, ?callable $change = null): array {
+    $fh = fopen($path, 'c+');
     flock($fh, LOCK_EX);
     $s = json_decode(stream_get_contents($fh) ?: '{}', true) ?: [];
     if ($change) {
@@ -65,9 +67,13 @@ function tg(string $method, array $params): array {
 }
 
 function notion(string $method, string $path, ?array $body = null): array {
-    [$code, $r] = http($method, 'https://api.notion.com/v1' . $path, [
-        'Authorization: Bearer ' . cfg()['NOTION_TOKEN'], 'Notion-Version: 2025-09-03',
-    ], $body);
+    for ($try = 0; ; $try++) {
+        [$code, $r] = http($method, 'https://api.notion.com/v1' . $path, [
+            'Authorization: Bearer ' . cfg()['NOTION_TOKEN'], 'Notion-Version: 2025-09-03',
+        ], $body);
+        if ($code !== 429 || $try === 3) break; // лимит Notion: 3 запроса в секунду
+        sleep(2 + $try);
+    }
     if ($code < 200 || $code > 299) throw new RuntimeException("Notion $method: $code " . ($r['message'] ?? ''));
     return $r;
 }
@@ -411,8 +417,12 @@ function summary(array $r, ?array $plan, int $now): string {
     return implode("\n", $l);
 }
 
+function menuKb(): array {
+    return ['keyboard' => [[['text' => '📅 Сегодня'], ['text' => '📊 Статистика']], [['text' => '🗓 Счётчики'], ['text' => '💊 Приём']],
+        [['text' => '🔁 Привычки'], ['text' => '🔔 Напоминания']]], 'resize_keyboard' => true, 'is_persistent' => true];
+}
 function btn(string $t, string $d): array { return ['text' => $t, 'callback_data' => $d]; }
-function kb(array $rows): array { return ['inline_keyboard' => $rows]; }
+function kb(array $rows): array { return ['inline_keyboard' => array_values(array_filter($rows))]; }
 
 function helpText(): string {
     return "<b>Как создать напоминание</b>\nПросто напиши сообщение:\n\n"
@@ -423,7 +433,13 @@ function helpText(): string {
         . "<code>05.01 14:00 Отправить документы</code> — по дате\n"
         . "<code>через 20м Достать бельё</code>\n"
         . "<code>4x 10:00-21:00 60м Выпить воды</code> — 4 раза в случайное время, не чаще раза в 60 мин\n\n"
-        . "/list — все напоминания\n/today — что придёт сегодня\n\n"
+        . "<b>Разделы</b> — кнопками внизу экрана:\n"
+        . "📅 Сегодня — всё на день, отметки одним нажатием\n"
+        . "🗓 Счётчики — сколько дней без чего-то, срывы и рекорды\n"
+        . "💊 Приём — курсы с перерывами\n"
+        . "🔁 Привычки — проекты Habit из Kaizen\n"
+        . "📊 Статистика — графики и настройки\n"
+        . "/check — проверить доступ к базам Notion\n\n"
         . "Чтобы изменить напоминание, открой его в /list и <b>ответь</b> на карточку новым расписанием или текстом. Можно править и в Notion.";
 }
 
@@ -456,20 +472,6 @@ function card(array $r, int $now): array {
     ])];
 }
 
-function todayView(int $now): string {
-    $items = [];
-    foreach (listAll(true) as $r) {
-        [$patch, $r2, $plan] = materialize($r, [], $now);
-        if ($patch) updateReminder($r['id'], $patch);
-        if ($r['active']) foreach (occurrences($r2, dayKey($now), $plan) as $t) $items[] = [$t, titleOf($r)];
-        if ($r['snooze'] && dayKey($r['snooze']) === dayKey($now)) $items[] = [$r['snooze'], titleOf($r) . ' (отложено)'];
-    }
-    if (!$items) return 'На сегодня ничего не запланировано 🙂';
-    sort($items);
-    $l = array_map(fn($x) => $x[0] <= $now ? '<s>' . loc($x[0])->format('H:i') . '</s> ' . esc($x[1]) : '<b>' . loc($x[0])->format('H:i') . '</b> ' . esc($x[1]), $items);
-    return "<b>Сегодня</b>\n\n" . implode("\n", $l);
-}
-
 // ---------- Обработка сообщений ----------
 
 function handleUpdate(array $u, int $now): void {
@@ -487,16 +489,25 @@ function handleUpdate(array $u, int $now): void {
         $owner = (string) state(function ($s) use ($from) { $s['owner'] = $s['owner'] ?? $from; return $s; })['owner'];
     }
     if ($from !== $owner) return;
+    if (isset($u['update_id'])) { // Telegram повторяет сообщение, если ответ задержался
+        $seen = false;
+        state(function ($s) use ($u, &$seen) {
+            $seen = in_array($u['update_id'], $s['uid'] ?? [], true);
+            $s['uid'] = array_slice(array_merge($s['uid'] ?? [], [$u['update_id']]), -20);
+            return $s;
+        });
+        if ($seen) return;
+    }
 
     $say = fn(string $t, ?array $k = null) => tg('sendMessage', ['chat_id' => $chat['id'], 'text' => $t, 'parse_mode' => 'HTML',
         'link_preview_options' => ['is_disabled' => true]] + ($k ? ['reply_markup' => $k] : []));
     try {
+        if (trackUpdate($cb, $text, $msg, (int) $chat['id'], $now)) return;
         if ($cb) { handleButton($cb, $chat['id'], $now); return; }
         if ($text === '') { $say('Пока понимаю только текст. /help — подсказка.'); return; }
         $cmd = $text[0] === '/' ? strtolower(preg_split('/[\s@]/', $text)[0]) : '';
-        if ($cmd === '/start' || $cmd === '/help') { $say(helpText()); return; }
+        if (in_array($cmd, ['/start', '/help', '/menu'], true)) { $say(helpText(), menuKb()); return; }
         if ($cmd === '/list') { [$t, $k] = listView($now); $say($t, $k); return; }
-        if ($cmd === '/today') { $say(todayView($now)); return; }
         if ($cmd === '/add') $text = trim((string) preg_replace('/^\S+/', '', $text));
         elseif ($cmd !== '') { $say('Не знаю такую команду. /help — подсказка.'); return; }
 
@@ -513,7 +524,7 @@ function handleUpdate(array $u, int $now): void {
         $say('🤔 ' . esc($e->getMessage()) . "\n\nПримеры: /help");
     } catch (Throwable $e) {
         logErr($e);
-        $say(strpos($e->getMessage(), 'Notion') === 0 ? '😵 Notion сейчас не отвечает или нет доступа к базе. Попробуй ещё раз чуть позже.' : '😵 Что-то пошло не так, запись есть в error.log.');
+        $say(errText($e));
     }
 }
 
@@ -580,25 +591,47 @@ function tick(int $now): void {
 }
 
 /** Подключает бота к Telegram, когда в config.php появился (или сменился) токен. */
-function ensureWebhook(): void {
+function ensureWebhook(int $now = 0): void {
     $c = cfg();
-    $key = hash('sha256', $c['BOT_TOKEN'] . '|' . $c['WEBHOOK_URL']);
+    $key = hash('sha256', $c['BOT_TOKEN'] . '|' . $c['WEBHOOK_URL'] . '|2');
     $s = state();
     if (($s['hook'] ?? '') === $key) return;
     $secret = bin2hex(random_bytes(24));
     state(function ($s) use ($secret) { $s['secret'] = $secret; return $s; });
     tg('setWebhook', ['url' => $c['WEBHOOK_URL'], 'secret_token' => $secret, 'allowed_updates' => ['message', 'callback_query'], 'drop_pending_updates' => false]);
     tg('setMyCommands', ['commands' => [
-        ['command' => 'list', 'description' => 'Все напоминания'],
-        ['command' => 'today', 'description' => 'Что придёт сегодня'],
+        ['command' => 'menu', 'description' => 'Меню'],
+        ['command' => 'today', 'description' => 'Сегодня'],
+        ['command' => 'counters', 'description' => 'Счётчики дней'],
+        ['command' => 'pills', 'description' => 'Приём бадов и таблеток'],
+        ['command' => 'habits', 'description' => 'Привычки из Kaizen'],
+        ['command' => 'stats', 'description' => 'Статистика и графики'],
+        ['command' => 'list', 'description' => 'Напоминания'],
+        ['command' => 'check', 'description' => 'Проверить доступ к Notion'],
         ['command' => 'help', 'description' => 'Подсказка'],
     ]]);
     state(function ($s) use ($key) { $s['hook'] = $key; return $s; });
+}
+
+function errText(Throwable $e): string {
+    $m = $e->getMessage();
+    if (strpos($m, 'Could not find') !== false) return "🔒 Notion не пускает меня к этой базе: интеграция к ней не подключена.\n\nПроверь все базы командой /check, там же ссылки.";
+    return strpos($m, 'Notion') === 0 ? '😵 Notion сейчас не отвечает. Попробуй ещё раз через минуту.' : '😵 Что-то пошло не так, запись есть в error.log.';
 }
 
 function logErr(Throwable $e): void {
     $msg = str_replace(array_filter([cfg()['BOT_TOKEN'] ?? '', cfg()['NOTION_TOKEN'] ?? '']), '***', $e->getMessage());
     $f = cfg()['LOG_FILE'] ?? __DIR__ . '/error.log';
     if (is_file($f) && filesize($f) > 500000) unlink($f);
+    $h = md5($msg); // одинаковую ошибку пишем не чаще раза в час
+    $t = jsonFile($f . '.seen', function ($s) use ($h) {
+        $s = array_filter($s, fn($x) => $x['at'] > time() - 3600);
+        $s[$h] = ['at' => $s[$h]['at'] ?? time(), 'n' => ($s[$h]['n'] ?? 0) + 1];
+        return $s;
+    });
+    if ($t[$h]['n'] > 1) return;
     file_put_contents($f, date('c') . ' ' . $msg . ' @' . basename($e->getFile()) . ':' . $e->getLine() . "\n", FILE_APPEND);
 }
+
+require __DIR__ . '/track.php';
+require __DIR__ . '/chart.php';

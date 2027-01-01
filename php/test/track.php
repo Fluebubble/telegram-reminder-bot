@@ -1,0 +1,194 @@
+<?php
+// php php/test/track.php — счётчики, приём, привычки, графики (без сети)
+require __DIR__ . '/../app/lib.php';
+set_error_handler(function ($n, $m, $f, $l) { throw new ErrorException($m, 0, $n, $f, $l); });
+$dir = sys_get_temp_dir() . '/trk' . getmypid();
+mkdir($dir);
+cfg(['BOT_TOKEN' => '1:TESTTOKEN', 'NOTION_TOKEN' => 'ntn_test', 'NOTION_DATA_SOURCE_ID' => 'rem', 'WEBHOOK_URL' => 'https://x/webhook.php', 'TIMEZONE' => 'Europe/Berlin',
+    'STATE_FILE' => "$dir/state.json", 'CACHE_FILE' => "$dir/cache.json", 'LOG_FILE' => "$dir/error.log"]);
+$n = 0; $bad = 0;
+function ok($c, $name) { global $n, $bad; $n++; if (!$c) { $bad++; echo "FAIL: $name\n"; } }
+function throws(callable $f, $name) { try { $f(); ok(false, $name); } catch (SpecError $e) { ok(true, $name); } }
+
+// Настоящие поля баз Notion
+const SCHEMA = [
+    'counters' => ['Name' => 'title', 'Start Date' => 'date', 'Режим' => 'select', 'Цель, дней' => 'number', 'Рекорд' => 'number', 'Progress' => 'status'],
+    'pills' => ['Препарат' => 'title', 'Доза' => 'rich_text', 'Время' => 'rich_text', 'Начал' => 'date', 'Приём, дней' => 'number', 'Сколько дней перерыв' => 'number', 'Циклов' => 'number',
+        'Каждые N дней' => 'number', 'Дни недели' => 'multi_select', 'Активно' => 'checkbox', 'Когда закончить' => 'date', 'Когда начать следующий прием' => 'date', 'Закончил' => 'date'],
+    'log' => ['Запись' => 'title', 'Событие' => 'select', 'Дата' => 'date', 'Счётчик' => 'relation', 'Препарат' => 'relation'],
+    'kaizen' => ['Name' => 'title', 'Type' => 'multi_select', 'Progress' => 'status', 'Date' => 'date', 'HighTask' => 'relation', 'Done/Undone Date' => 'date'],
+];
+$db = ['counters' => [], 'pills' => [], 'log' => [], 'kaizen' => [], 'rem' => []];
+$sent = []; $seq = 0; $down = false; $clock = '2026-12-01T00:00:00.000Z'; $calls = 0;
+function pg($id, $p, $born) {
+    foreach ($p as &$v) foreach (['title', 'rich_text'] as $k) if (isset($v[$k])) foreach ($v[$k] as &$t) $t['plain_text'] = $t['text']['content'];
+    unset($v, $t);
+    return ['id' => $id, 'url' => "https://n/$id", 'created_time' => $born, 'properties' => $p];
+}
+function match_f($f, $p) {
+    if (!$f) return true;
+    if (isset($f['and'])) { foreach ($f['and'] as $x) if (!match_f($x, $p)) return false; return true; }
+    if (isset($f['or'])) return true;
+    if (isset($f['timestamp'])) return true;
+    $v = $p['properties'][$f['property']] ?? [];
+    if (isset($f['multi_select'])) return in_array($f['multi_select']['contains'], array_column($v['multi_select'] ?? [], 'name'), true);
+    if (isset($f['status'])) return ($v['status']['name'] ?? '') !== $f['status']['does_not_equal'];
+    if (isset($f['relation'])) return ($v['relation'][0]['id'] ?? '') === $f['relation']['contains'];
+    if (isset($f['date'])) return substr($v['date']['start'] ?? '', 0, 10) >= $f['date']['on_or_after'];
+    throw new Exception('filter');
+}
+function checkProps($ds, $props) {
+    $s = array_search($ds, DS, true);
+    if (!$s) return;
+    foreach ($props as $name => $v) { ok((SCHEMA[$s][$name] ?? null) === key($v), "поле $s.$name"); ok(!isset($v['select']) || $v['select'] === null || in_array($v['select']['name'], ['Строгий', 'Мягкий', 'Срыв', 'Принял', 'Пропустил'], true), 'опция'); }
+}
+function checkTg($m, $b) {
+    $t = $b['text'] ?? '';
+    if ($m !== 'sendPhoto' && $m !== 'answerCallbackQuery' && isset($b['text'])) {
+        $st = [];
+        preg_match_all('#<(/?)(\w+)[^>]*>#', $t, $x, PREG_SET_ORDER);
+        foreach ($x as $y) { if ($y[1]) { ok(array_pop($st) === $y[2], "HTML: $t"); } else $st[] = $y[2]; }
+        ok(!$st, "HTML не закрыт: $t");
+    }
+    foreach ($b['reply_markup']['inline_keyboard'] ?? [] as $row) { ok($row && count($row) <= 8, 'ряд кнопок'); foreach ($row as $k) ok(isset($k['url']) || strlen($k['callback_data']) <= 64, 'длина кнопки ' . ($k['callback_data'] ?? '')); }
+}
+$GLOBALS['HTTP_MOCK'] = function ($m, $url, $b) use (&$db, &$sent, &$seq, &$down, &$clock, &$calls) {
+    json_encode($b, JSON_THROW_ON_ERROR);
+    if (strpos($url, 'telegram')) { checkTg(basename($url), $b); $sent[] = [basename($url), $b]; return [200, ['ok' => true, 'result' => ['message_id' => count($sent)]]]; }
+    $calls++;
+    if ($down) return [404, ['message' => 'Could not find data_source']];
+    if (preg_match('#/data_sources/([^/?]+)/query#', $url, $x)) {
+        $k = array_search($x[1], DS, true) ?: 'rem';
+        return [200, ['results' => array_values(array_filter($db[$k], fn($p) => match_f($b['filter'] ?? null, $p))), 'has_more' => false]];
+    }
+    if (preg_match('#/data_sources/([^/?]+)$#', $url)) { $r = []; foreach (SCHEMA['kaizen'] as $n => $t) $r[$n] = ['id' => 'a%5B' . md5($n)]; return [200, ['properties' => $r]]; }
+    if ($m === 'POST') {
+        $ds = $b['parent']['data_source_id'];
+        checkProps($ds, $b['properties']);
+        $id = str_pad(dechex(++$seq), 32, '0', STR_PAD_LEFT);
+        return [200, $db[array_search($ds, DS, true) ?: 'rem'][$id] = pg($id, $b['properties'], $clock)];
+    }
+    $id = basename($url);
+    foreach ($db as $k => $rows) if (isset($rows[$id])) {
+        if (!empty($b['in_trash'])) { unset($db[$k][$id]); return [200, []]; }
+        checkProps(DS[$k] ?? '', $b['properties']);
+        $q = pg($id, $b['properties'], $clock);
+        $db[$k][$id]['properties'] = array_merge($db[$k][$id]['properties'], $q['properties']);
+        return [200, $db[$k][$id]];
+    }
+    return [404, ['message' => 'Could not find page']];
+};
+$uid = 0;
+$go = function ($t, $now) use (&$uid) { handleUpdate(['update_id' => ++$uid, 'message' => ['message_id' => 1, 'text' => $t, 'from' => ['id' => 7], 'chat' => ['id' => 7, 'type' => 'private']]], $now); };
+$press = function ($d, $now) use (&$uid) { handleUpdate(['update_id' => ++$uid, 'callback_query' => ['id' => 'q', 'data' => $d, 'from' => ['id' => 7], 'message' => ['message_id' => 2, 'text' => 'x', 'chat' => ['id' => 7, 'type' => 'private']]]], $now); };
+$last = function () use (&$sent) { for ($i = count($sent) - 1; $i >= 0; $i--) if (in_array($sent[$i][0], ['sendMessage', 'editMessageText'], true)) return $sent[$i][1]['text']; };
+$alert = function () use (&$sent) { for ($i = count($sent) - 1; $i >= 0; $i--) if ($sent[$i][0] === 'answerCallbackQuery') return $sent[$i][1]['text'] ?? ''; };
+$count = function ($s) use (&$sent) { return count(array_filter($sent, fn($x) => $x[0] === 'sendMessage' && strpos($x[1]['text'], $s) !== false)); };
+$first = fn($sec) => array_key_first(cache()[$sec]);
+
+// ---------- Чистая логика ----------
+ok(pDays('21') === 21 && pDays('3 недели') === 21 && pDays('2 месяца') === 60 && pDays('месяц') === 30 && pDays('30 дней') === 30 && pDays('год') === 365, 'длительность');
+throws(fn() => pDays('много'), 'длительность: ошибка');
+ok(nearDate('12.12', '2027-01-01') === '2026-12-12' && nearDate('5.1', '2026-12-30') === '2027-01-05' && nearDate('вчера', '2027-01-01') === '2026-12-31' && nearDate('понедельник', '2027-01-01') === '2027-01-04', 'ближайшая дата');
+ok(slipDays('12.12, 14.12-16.12', '2027-01-01') === ['2026-12-12', '2026-12-14', '2026-12-15', '2026-12-16'], 'несколько дат');
+ok(slipDays('30.12 - 01.01', '2027-01-01') === ['2026-12-30', '2026-12-31', '2027-01-01'], 'период через новый год');
+throws(fn() => slipDays('02.01', '2027-01-01'), 'срыв в будущем');
+$p = ['start' => '2026-11-02', 'len' => 30, 'rest' => 30, 'cycles' => null, 'every' => 1, 'days' => [], 'times' => [540], 'on' => true, 'born' => 0, 'id' => 'x'];
+ok(phase($p, '2026-12-01')['n'] === 30 && phase($p, '2026-12-02')['k'] === 'off' && phase($p, '2026-12-31')['left'] === 1 && phase($p, '2027-01-01')['n'] === 1 && phase($p, '2027-01-01')['cyc'] === 2, 'месяц через месяц');
+ok(phase(['cycles' => 2] + $p, '2027-01-31')['k'] === 'done' && phase(['cycles' => 2] + $p, '2027-01-30')['k'] === 'on', 'два цикла');
+ok(phase(['rest' => 0, 'len' => 21] + $p, '2026-11-22')['k'] === 'on' && phase(['rest' => 0, 'len' => 21] + $p, '2026-11-23')['k'] === 'done', '3 недели');
+ok(phase($p, '2026-11-01')['k'] === 'soon' && phase(['len' => null] + $p, '2027-06-01')['k'] === 'on', 'до начала и без конца');
+ok(count(slots(['every' => 2] + $p, '2026-11-03')) === 0 && count(slots(['every' => 2] + $p, '2026-11-04')) === 1 && !slots(['days' => [0]] + $p, '2026-11-03'), 'частота');
+ok(count(slots($p, '2026-12-10')) === 0, 'в перерыв не напоминаем');
+$sl = planSlots(60, [540], 1, [], '2027-01-01', at('2027-01-01', 600));
+ok(count($sl) === 60 && dayKey($sl[0]) === '2027-01-02' && loc(end($sl))->format('H:i') === '09:00' && dayKey(end($sl)) === '2027-03-02', '60 повторений');
+ok(array_map('dayKey', planSlots(3, [540], 1, [0, 2], '2027-01-01', 0)) === ['2027-01-04', '2027-01-06', '2027-01-11'], 'по дням недели');
+
+// ---------- Счётчики ----------
+$T = at('2027-01-01', 12 * 60);
+$go('/start', $T);
+ok(isset(end($sent)[1]['reply_markup']['keyboard']), 'меню');
+$down = true; $go('🗓 Счётчики', $T); ok(strpos($last(), '/check') !== false, 'понятная ошибка доступа'); $go('/check', $T); ok(substr_count($last(), '❌') === 5, 'check'); $down = false;
+$go('/check', $T); ok(substr_count($last(), '✅') === 5, 'check ок');
+$go('🗓 Счётчики', $T); ok(strpos($last(), 'Пока пусто') !== false, 'пусто');
+$press('c:new', $T); $go('Не курю <x>', $T); $go('чушь', $T); ok(strpos($last(), '🤔') !== false, 'переспрашивает');
+$go('01.12', $T); $press('f:строгий', $T); $press('f:30', $T);
+$c = $first('counters');
+ok(strpos($last(), '31 день') !== false && strpos($last(), '31 из 30') !== false && $db['counters'][$c]['properties']['Progress']['status']['name'] === 'Actual', 'создан: ' . $last());
+$press("c:s:$c", $T); $go('11.12, 20.12', $T);
+ok(strpos($last(), 'Стрик: <b>12 дней') !== false && strpos($last(), 'Рекорд: 12') !== false && strpos($last(), '29 из 31 (94%)') !== false && count($db['log']) === 2, 'строгий режим: ' . $last());
+$press("c:m:$c", $T); ok(strpos($last(), 'Стрик: <b>29 дней') !== false, 'мягкий режим');
+$press("c:m:$c", $T); $press("c:u:$c", $T); ok(strpos($last(), 'Стрик: <b>21 день') !== false && count($db['log']) === 1, 'убрать срыв');
+$press("c:s:$c", $T); $press('f:сегодня', $T); ok(strpos($last(), 'Стрик: <b>0 дней') !== false && strpos($last(), 'Рекорд: 21') !== false && cache()['counters'][$c]['record'] === 21, 'срыв сегодня');
+$press("c:s:$c", $T); $go('25.12', $T); ok(strpos($last(), 'Рекорд: 14') !== false, 'срыв задним числом уменьшил рекорд');
+$press("c:s:$c", $T); $go('25.11', $T); ok(strpos($last(), 'не может быть раньше') !== false, 'срыв до начала'); $press('f:!', $T);
+$press("c:r:$c", $T); $press("c:ry:$c", $T); ok(strpos($last(), 'Рекорд: 14') !== false && strpos($last(), 'Срывов: 1') !== false, 'заново: рекорд сохранён ' . $last());
+$T2 = at('2027-01-08', 720); sync('counters', $T2); ok(counterStats(cache()['counters'][$c], [], '2027-01-08')['record'] === 14, 'рекорд после синхронизации');
+$db['counters'][$c]['properties']['Start Date']['date']['start'] = '2026-06-01'; sync('counters', $T2); ok(counterStats(cache()['counters'][$c], ['2026-06-10'], '2027-01-08')['record'] === 212, 'дату сдвинули в Notion');
+$db['counters'][$c]['properties']['Start Date']['date']['start'] = '2027-01-01'; sync('counters', $T2);
+$press("c:h:$c", $T); ok(end($sent)[0] === 'answerCallbackQuery' && $sent[count($sent) - 2][0] === 'sendPhoto', 'график счётчика'); $press('c:hh', $T);
+$press("c:a:$c", $T); $press('c:al', $T); ok(strpos($last(), 'Архив') !== false && !cache()['counters'][$c]['on'], 'архив'); $press("c:a:$c", $T);
+
+// ---------- Приём ----------
+$go('💊 Приём', $T); $press('p:new', $T); $go('Ашваганда', $T); $go('1 капсула', $T); $go('09:00, 21:00', $T); $press('f:1', $T); $press('f:30', $T); $press('f:30', $T); $press('f:-', $T); $press('f:сегодня', $T);
+ok(strpos($last(), 'курс 30 дней, перерыв 30 дней, повторять постоянно') !== false, 'план: ' . $last());
+$press('f:ok', $T); $p1 = $first('pills'); ok(strpos($last(), 'день 1 из 30') !== false, 'создан курс');
+$press('p:new', $T); $go('Крем', $T); $press('f:-', $T); $press('f:21:00', $T); $press('f:1', $T); $go('3 недели', $T); $press('f:-', $T); $press('f:сегодня', $T);
+ok(strpos($last(), 'курс 21 день без повторов') !== false && strpos($last(), 'Всё верно') !== false, 'без перерыва циклы не спрашиваем'); $press('f:ok', $T);
+$p2 = array_key_last(cache()['pills']);
+$clock = '2027-01-01T11:00:00.000Z';
+trackTick($T); ok($count('Приём в') === 0, 'старое время не шлём');
+ok(cache()['pills'][$p1]['end'] === '2027-01-31' && cache()['pills'][$p1]['next'] === '2027-03-02', 'даты для формул');
+$e = at('2027-01-01', 1260); trackTick($e); trackTick($e + 60); ok($count('Приём в 21:00') === 1 && strpos($last(), 'Ашваганда') && strpos($last(), 'Крем'), 'одно сообщение на два препарата');
+$press("pt:$e:$p1", $e + 60); ok(strpos($last(), '✅ <b>Ашваганда') !== false && strpos($last(), '▫️ <b>Крем') !== false, 'отметил один');
+$press("pz:$e:15", $e + 120); trackTick($e + 600); ok($count('Приём в 21:00') === 1, 'отложено'); trackTick($e + 1080); ok($count('Приём в 21:00') === 2, 'напомнил снова');
+trackTick($e + 1080 + 3600); ok($count('Ещё не отмечено') === 1, 'повтор через час');
+$press("pa:$e", $e + 5000); ok(strpos($last(), '▫️') === false, 'принял всё'); trackTick($e + 9000); ok($count('Ещё не отмечено') === 1, 'после отметки тишина');
+$press("pu:$e:$p2", $e + 9000); ok(!isset(marks()[$p2][$e]), 'отмена'); $press("ps:$e:$p2", $e + 9000);
+$d2 = at('2027-01-02', 1300); $s = pillStats(cache()['pills'][$p1], $d2); ok([$s['due'], $s['ok']] === [2, 1], 'пропуск утром посчитан: ' . json_encode($s));
+$press("p:v:$p1", $d2); ok(strpos($last(), 'Принято 1 из 2 (50%)') !== false, 'карточка');
+foreach (['p:h:' . $p1, 'p:hh'] as $x) $press($x, $d2);
+$press("p:times:$p1", $d2); $go('08:00', $d2); ok(cache()['pills'][$p1]['times'] === [480], 'новое время');
+$f1 = at('2027-01-31', 600); trackTick($d2 + 60); trackTick($f1); ok($count('начался перерыв') === 1, 'перерыв объявлен'); trackTick($f1 + 60); ok($count('начался перерыв') === 1, 'один раз');
+trackTick(at('2027-03-02', 600)); ok($count('начинается цикл 2') === 1, 'новый цикл');
+$press("p:a:$p1", $d2); ok(!cache()['pills'][$p1]['on'] && !pillsAt(at('2027-01-03', 480)), 'пауза'); $press("p:a:$p1", at('2027-01-06', 600));
+$press("pt:" . at('2027-01-06', 480) . ":$p1", at('2027-01-06', 601)); ok((pillStats(cache()['pills'][$p1], at('2027-01-06', 700))['days']['2027-01-04'] ?? null) === null, 'дни паузы не пропуски');
+$press("p:a:$p2", $f1); $press("p:a:$p2", $f1); ok(cache()['pills'][$p2]['start'] === '2027-01-31', 'законченный курс начинается заново');
+
+// ---------- Привычки ----------
+$clock = '2026-12-01T00:00:00.000Z';
+$go('🔁 Привычки', $T); ok(strpos($last(), 'Пока пусто') !== false, 'привычек нет');
+$press('h:new', $T); $go('Медитация', $T); $press('f:60', $T); $go('07:30', $T); $press('f:1', $T); $press('f:завтра', $T);
+ok(strpos($last(), '02.01.2027 — 02.03.2027') !== false, 'сроки: ' . $last()); $press('f:ok', $T);
+$h = $first('habits'); ok(strpos($last(), '0 из 60') !== false && strpos($last(), 'осталось: 60') !== false, 'счёт до записи');
+ok(array_column($db['kaizen'][$h]['properties']['Type']['multi_select'], 'name') === ['Project', 'Habit'], 'тип Habit');
+trackTick($T + 300); $ts = tasksOf($h); ok(count($ts) === 60 && empty(state()['jobs']) && $ts[59]['name'] === 'Медитация (60)', '60 задач в Kaizen');
+sync('habits', $T + 700); ok(count(tasksOf($h)) === 60 && tasksOf($h)[0]['dt'], 'прочитались обратно');
+$m = at('2027-01-02', 450); trackTick($m); ok($count('Повторение 1 из 60') === 1, 'напоминание'); trackTick($m + 60); ok($count('Повторение 1 из 60') === 1, 'без дублей');
+$press('hd:' . $ts[0]['id'], $m + 60); ok(strpos($last(), '✅ Сделано') !== false && $db['kaizen'][$ts[0]['id']]['properties']['Progress']['status']['name'] === 'Done', 'выполнено');
+$press('hu:' . $ts[0]['id'], $m + 60); ok(isOpen(cache()['tasks'][$ts[0]['id']]), 'отмена'); $press('hd:' . $ts[0]['id'], $m + 60);
+$press('hz:15:' . $ts[1]['id'], at('2027-01-03', 451)); trackTick(at('2027-01-03', 467)); ok($count('Повторение 2 из 60') === 1, 'отложенная привычка');
+$press('hx:' . $ts[1]['id'], at('2027-01-03', 470));
+$q = at('2027-01-05', 700); $press("h:v:$h", $q); ok(strpos($last(), 'По плану на сегодня: 4, сделано: 1 (отстаёшь на 3)') !== false && strpos($last(), 'Не отмечено') !== false, 'план и факт: ' . $last());
+$press("h:h:$h", $q); $press("h:p:$h", $q); $press("h:py:$h", $q); trackTick($q); $o = array_values(array_filter(tasksOf($h), 'isOpen'));
+ok(dayKey($o[0]['at']) === '2027-01-06' && count($o) === 58 && $db['kaizen'][$o[0]['id']]['properties']['Date']['date']['start'] === '2027-01-06T07:30:00', 'сдвиг плана');
+$press("h:times:$h", $q); $go('20:00', $q); trackTick($q + 60); ok(loc(array_values(array_filter(tasksOf($h), 'isOpen'))[0]['at'])->format('d H:i') === '05 20:00', 'новое время привычки');
+$press("h:more:$h", $q); $press('f:10', $q); trackTick($q + 120); $ts = tasksOf($h); ok(count($ts) === 70 && end($ts)['name'] === 'Медитация (70)' && count(array_unique(array_column($ts, 'at'))) === 70, 'ещё 10');
+$press("h:a:$h", $q); $z = $count('Повторение'); trackTick(at('2027-01-05', 1200)); ok($count('Повторение') === $z, 'пауза привычки'); $press("h:a:$h", $q);
+
+// ---------- Сегодня, статистика, сводка ----------
+$y = at('2027-01-05', 1210); $go('📅 Сегодня', $y); ok(strpos($last(), '🔁 Медитация') !== false && strpos($last(), 'Счётчики') !== false, 'сегодня: ' . $last());
+$it = todayItems($y); foreach ($it as $i) $press($i['cb'], $y); ok(!array_filter(todayItems($y), fn($i) => $i['s'] !== 1), 'отметил всё'); $press($it[0]['cb'], $y); ok(todayItems($y)[0]['s'] === 0, 'снял отметку');
+$z = $count('Остались неотмеченные'); trackTick(at('2027-01-05', 1295)); trackTick(at('2027-01-05', 1296)); ok($count('Остались неотмеченные') === $z + 1, 'вечерняя сводка');
+foreach ([7, 30, 90, 365] as $d) $press("m:stats:$d", $y); ok(strpos($last(), 'Привычки') !== false, 'статистика'); $press('m:pic:30', $y); ok($sent[count($sent) - 2][0] === 'sendPhoto', 'картинка');
+$press('m:set', $y); $press('m:set:nag', $y); ok(!setting('nag') && setting('evening'), 'настройки');
+$go('через 20м Бельё', $y); ok(strpos($last(), 'Создано') !== false && count($db['rem']) === 1, 'обычное напоминание не мешает');
+$b = count($sent); handleUpdate(['update_id' => $uid, 'message' => ['message_id' => 1, 'text' => '/stats', 'from' => ['id' => 7], 'chat' => ['id' => 7, 'type' => 'private']]], $y); ok(count($sent) === $b, 'повтор от Telegram игнорируется');
+$press("h:f:$h", $y); $press("h:fy:$h", $y); trackTick($y + 60); ok($db['kaizen'][$h]['properties']['Progress']['status']['name'] === 'Done' && count($db['kaizen']) === 1 + count(array_filter($db['kaizen'], fn($p) => isset($p['properties']['HighTask']) )), 'завершено');
+ok(!array_filter($db['kaizen'], fn($p) => ($p['properties']['Progress']['status']['name'] ?? '') === 'Not started'), 'лишние задачи убраны');
+$press("c:xy:$c", $y); ok(!isset($db['counters'][$c]), 'счётчик удалён'); $press("p:xy:$p1", $y); $press("p:v:$p1", $y); ok(strpos($alert(), 'Не нашёл') !== false, 'старая кнопка');
+$err = is_file("$dir/error.log") ? file_get_contents("$dir/error.log") : '';
+foreach (explode("\n", trim($err)) as $l) ok($l === '' || strpos($l, 'Could not find') !== false, "ошибка в логе: $l");
+echo ($bad ? "FAILED $bad of $n" : "OK, $n проверок") . "\n";
+array_map('unlink', glob("$dir/*")); rmdir($dir);
+exit($bad ? 1 : 0);

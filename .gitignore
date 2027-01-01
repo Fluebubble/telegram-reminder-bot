@@ -7,3 +7,5 @@ php/app/config.php
 php/app/state.json
 php/app/tick.lock
 php/app/error.log
+php/app/cache.json
+php/app/error.log.seen

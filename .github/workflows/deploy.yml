@@ -19,6 +19,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: php php/test/run.php
+      - run: php php/test/track.php
 
   deploy:
     needs: test
