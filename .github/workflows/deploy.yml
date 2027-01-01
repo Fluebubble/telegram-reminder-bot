@@ -18,6 +18,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - uses: shivammathur/setup-php@v2 # та же версия, что на хостинге
+        with:
+          php-version: '7.4'
+          extensions: gd, mbstring, curl
       - run: php php/test/run.php
       - run: php php/test/track.php
 

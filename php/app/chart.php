@@ -45,7 +45,7 @@ function box($im, int $x, int $y, int $w, int $h, string $c, int $r = 5): void {
     imagefilledrectangle($im, $x, $y + $r, $x + $w - 1, $y + $h - 1 - $r, $k);
     if ($r > 0) foreach ([[$x + $r, $y + $r], [$x + $w - 1 - $r, $y + $r], [$x + $r, $y + $h - 1 - $r], [$x + $w - 1 - $r, $y + $h - 1 - $r]] as [$a, $b]) imagefilledellipse($im, $a, $b, 2 * $r - 1, 2 * $r - 1, $k);
 }
-function png($im): string { ob_start(); imagepng($im); $s = ob_get_clean(); imagedestroy($im); return $s; }
+function png($im): string { ob_start(); imagepng($im); $s = ob_get_clean(); if (PHP_VERSION_ID < 80000) imagedestroy($im); return $s; }
 function head($im, string $title, string $sub): void {
     put_text($im, 40, 62, cleanText($title, 26, 920, true), 26, INK, true);
     put_text($im, 40, 98, cleanText($sub, 16, 920), 16, MUTE);
