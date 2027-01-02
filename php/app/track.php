@@ -57,6 +57,8 @@ function pNum(array $x, string $n): ?int { return isset($x[$n]['number']) ? (int
 function pDay(array $x, string $n): ?string { $t = notionDate($x[$n]['date'] ?? null); return $t === null ? null : dayKey($t); }
 function pRel(array $x, string $n): ?string { return isset($x[$n]['relation'][0]['id']) ? str_replace('-', '', $x[$n]['relation'][0]['id']) : null; }
 
+/** Эмодзи страницы; null — иконки нет, '' — своя картинка, её не трогаем. */
+function pIcon(array $p): ?string { return empty($p['icon']) ? null : ($p['icon']['emoji'] ?? ''); }
 function pInv(array $x): array { return array_column($x['Invest/Spend']['multi_select'] ?? [], 'name'); }
 
 function rowOf(string $sec, array $p): array {
@@ -80,9 +82,9 @@ function rowOf(string $sec, array $p): array {
     }
     if ($sec === 'log') return ['id' => $r['id'], 'ev' => $x['Событие']['select']['name'] ?? '', 'at' => notionDate($x['Дата']['date'] ?? null) ?? $r['born'],
         'c' => pRel($x, 'Счётчик'), 'p' => pRel($x, 'Препарат')];
-    if ($sec === 'habits') return $r + ['name' => pText($x, 'Name') ?: 'Без названия', 'st' => $x['Progress']['status']['name'] ?? '', 'inv' => pInv($x)];
+    if ($sec === 'habits') return $r + ['name' => pText($x, 'Name') ?: 'Без названия', 'st' => $x['Progress']['status']['name'] ?? '', 'inv' => pInv($x), 'icon' => pIcon($p)];
     return ['id' => $r['id'], 'h' => pRel($x, 'HighTask'), 'name' => pText($x, 'Name'), 'at' => notionDate($x['Date']['date'] ?? null),
-        'dt' => strlen($x['Date']['date']['start'] ?? '') > 10, 'st' => $x['Progress']['status']['name'] ?? '', 'inv' => pInv($x)];
+        'dt' => strlen($x['Date']['date']['start'] ?? '') > 10, 'st' => $x['Progress']['status']['name'] ?? '', 'inv' => pInv($x), 'icon' => pIcon($p)];
 }
 
 function queryAll(string $ds, ?array $filter, array $props = []): array {
@@ -202,11 +204,34 @@ function toNotion(string $sec, array $p): array {
     return nProps($o);
 }
 
+/** Свойства и иконка страницы для запроса к Notion. */
+function pageBody(string $sec, array $p): array {
+    $b = [];
+    if ($x = toNotion($sec, $p)) $b['properties'] = $x;
+    if (array_key_exists('icon', $p)) $b['icon'] = $p['icon'] ? ['type' => 'emoji', 'emoji' => $p['icon']] : null;
+    return $b;
+}
+
+/** Запрос к странице. Если Notion не знает такой эмодзи, обходимся без иконки. */
+function sendPage(string $method, string $path, array $b): array {
+    try { return notion($method, $path, $b); }
+    catch (RuntimeException $e) {
+        if (empty($b['icon']) || !preg_match('/: 400 .*(icon|emoji)/is', $e->getMessage())) throw $e;
+        unset($b['icon']);
+        if (!$b) throw new SpecError('Notion не принимает такую иконку. Пришли другой эмодзи');
+        logErr($e);
+        return notion($method, $path, $b);
+    }
+}
+
 function save(string $sec, string $id, array $patch): array {
-    $props = toNotion($sec, $patch);
-    notion('PATCH', "/pages/$id", ['properties' => $props]);
-    if ($sec === 'habits') state(function ($s) use ($id, $props) { // правка не должна откатиться после шаблона
-        foreach ($s['jobs'] ?? [] as $i => $j) if ($j['op'] === 'fix' && $j['id'] === $id) $s['jobs'][$i]['props'] = $props + $j['props'];
+    $b = pageBody($sec, $patch);
+    sendPage('PATCH', "/pages/$id", $b);
+    if ($sec === 'habits') state(function ($s) use ($id, $b) { // правка не должна откатиться после шаблона
+        foreach ($s['jobs'] ?? [] as $i => $j) if ($j['op'] === 'fix' && $j['id'] === $id) {
+            $s['jobs'][$i]['props'] = ($b['properties'] ?? []) + $j['props'];
+            if (array_key_exists('icon', $b)) $s['jobs'][$i]['icon'] = $b['icon'];
+        }
         return $s;
     });
     $row = array_merge(cache()[$sec][$id] ?? ['id' => $id], $patch);
@@ -216,14 +241,14 @@ function save(string $sec, string $id, array $patch): array {
 
 function template(): array { return ['type' => 'template_id', 'template_id' => cfg()['TEMPLATE'] ?? TEMPLATE, 'timezone' => tz()->getName()]; }
 
-function add(string $sec, array $row, ?string $icon = null, bool $tpl = false): array {
-    $b = ['parent' => ['type' => 'data_source_id', 'data_source_id' => ds(isset(DS[$sec]) ? $sec : 'kaizen')], 'properties' => toNotion($sec, $row)];
-    if ($icon) $b['icon'] = ['type' => 'emoji', 'emoji' => $icon];
-    try { $p = notion('POST', '/pages', $tpl ? $b + ['template' => template()] : $b); }
+function add(string $sec, array $row, bool $tpl = false): array {
+    $b = ['parent' => ['type' => 'data_source_id', 'data_source_id' => ds(isset(DS[$sec]) ? $sec : 'kaizen')]] + pageBody($sec, $row);
+    if (empty($b['icon'])) unset($b['icon']);
+    try { $p = sendPage('POST', '/pages', $tpl ? $b + ['template' => template()] : $b); }
     catch (RuntimeException $e) {
         if (!$tpl || !preg_match('/: 40[04]/', $e->getMessage())) throw $e;
         logErr($e); // шаблон удалили: создаём без него
-        $p = notion('POST', '/pages', $b);
+        $p = sendPage('POST', '/pages', $b);
     }
     $row = ['id' => str_replace('-', '', $p['id']), 'url' => $p['url'] ?? '', 'born' => time()] + $row;
     put($sec, $row['id'], $row);
@@ -511,8 +536,8 @@ function habitsView(int $now): array {
     foreach (cache()['habits'] as $h) {
         $s = habitStats(tasksOf($h['id']), $now);
         $all = $s['all'] + jobsLeft($h['id'], 'add');
-        $l[] = ($h['st'] === 'Paused' ? '⏸ ' : '') . '<b>' . esc($h['name']) . "</b>\n" . ($all ? bar($s['done'] / $all) . " {$s['done']}/$all" . ($s['streak'] > 1 ? " · 🔥 {$s['streak']}" : '') : 'задач пока нет');
-        $k[] = btn(mb_substr($h['name'], 0, 28), 'h:v:' . $h['id']);
+        $l[] = ($h['st'] === 'Paused' ? '⏸ ' : '') . (($h['icon'] ?? '') ? $h['icon'] . ' ' : '') . '<b>' . esc($h['name']) . "</b>\n" . ($all ? bar($s['done'] / $all) . " {$s['done']}/$all" . ($s['streak'] > 1 ? " · 🔥 {$s['streak']}" : '') : 'задач пока нет');
+        $k[] = btn((($h['icon'] ?? '') ? $h['icon'] . ' ' : '') . mb_substr($h['name'], 0, 28), 'h:v:' . $h['id']);
     }
     if (!$k) $l[] = "Пока пусто. Создай привычку здесь или поставь проекту в Kaizen типы <b>Project</b> и <b>Habit</b>.";
     $k = array_chunk($k, 2);
@@ -526,7 +551,7 @@ function habitCard(string $id, int $now): array {
     $s = habitStats($ts, $now);
     $wait = jobsLeft($id);
     $all = $s['all'] + jobsLeft($id, 'add');
-    $l = ['<b>🔁 ' . esc($h['name']) . '</b>' . ($h['st'] === 'Paused' ? ' · ⏸ пауза' : ''), ''];
+    $l = ['<b>' . (($h['icon'] ?? '') ?: '🔁') . ' ' . esc($h['name']) . '</b>' . ($h['st'] === 'Paused' ? ' · ⏸ пауза' : ''), ''];
     $l[] = $all ? bar($s['done'] / $all, 12) . ' ' . $s['done'] . ' из ' . $all . ' (' . round(100 * $s['done'] / $all) . '%)' : 'Задач пока нет.';
     if ($s['due']) {
         $gap = $s['due'] - $s['dueOk'];
@@ -549,6 +574,7 @@ function habitCard(string $id, int $now): array {
     $k[] = [btn('📊 График', "h:h:$id"), btn($h['st'] === 'Paused' ? '▶️ Продолжить' : '⏸ Пауза', "h:a:$id")];
     $k[] = [btn('⏰ Время', "h:times:$id"), btn('➕ Повторения', "h:more:$id"), btn('💎 Invest/Spend', "h:inv:$id")];
     $k[] = [btn('✏️ Имя проекта', "h:name:$id"), btn('📝 Имя задач', "h:tname:$id")];
+    $k[] = [btn('🎨 Иконка проекта', "h:icon:$id"), btn('🎨 Иконка задач', "h:ticon:$id")];
     $k[] = [btn('⏩ Сдвинуть план на сегодня', "h:p:$id")];
     $k[] = [btn('📄 Применить ProjectTemplate', "h:tpl:$id")];
     $k[] = [btn('🏁 Завершить', "h:f:$id"), btn('🗑 Удалить', "h:x:$id")];
@@ -612,7 +638,7 @@ function taskMsg(string $id, int $now): array {
     $s = habitStats($all, $now);
     $n = array_search($id, array_column($all, 'id'), true) + 1;
     $nm = bareName($t['name']);
-    $l = ['🔁 <b>' . esc($nm) . '</b>' . ($nm !== $h['name'] ? "\n<i>" . esc($h['name']) . '</i>' : ''), "Повторение $n из " . count($all) . ($t['at'] && dayKey($t['at']) !== dayKey($now) ? ' · ' . dm(dayKey($t['at'])) : '')];
+    $l = [(($t['icon'] ?? '') ?: (($h['icon'] ?? '') ?: '🔁')) . ' <b>' . esc($nm) . '</b>' . ($nm !== $h['name'] ? "\n<i>" . esc($h['name']) . '</i>' : ''), "Повторение $n из " . count($all) . ($t['at'] && dayKey($t['at']) !== dayKey($now) ? ' · ' . dm(dayKey($t['at'])) : '')];
     if (!isOpen($t)) {
         $l[] = ($t['st'] === 'Undone' ? '❌ Не сделано' : '✅ Сделано') . "\n" . bar($s['done'] / max(1, $s['all'])) . " {$s['done']}/{$s['all']}" . ($s['streak'] > 1 ? " · 🔥 {$s['streak']}" : '');
         return [implode("\n", $l), kb([[btn('↩️ Отменить', "hu:$id"), btn('Открыть', 'h:v:' . $t['h'])]])];
@@ -632,7 +658,7 @@ function todayItems(int $now): array {
         $it[] = ['at' => $t, 'n' => '💊 ' . $p['name'], 's' => $e === '' ? 0 : ($e === 'Принял' ? 1 : 2), 'cb' => "y:p:$t:{$p['id']}"];
     }
     foreach ($c['tasks'] as $t) if ($t['at'] && dayKey($t['at']) === $day && ($c['habits'][$t['h']]['st'] ?? 'Paused') !== 'Paused')
-        $it[] = ['at' => $t['at'], 'n' => '🔁 ' . bareName($t['name'] ?: $c['habits'][$t['h']]['name']), 's' => isOpen($t) ? 0 : ($t['st'] === 'Undone' ? 2 : 1), 'cb' => 'y:h:' . $t['id']];
+        $it[] = ['at' => $t['at'], 'n' => (($t['icon'] ?? '') ?: (($c['habits'][$t['h']]['icon'] ?? '') ?: '🔁')) . ' ' . bareName($t['name'] ?: $c['habits'][$t['h']]['name']), 's' => isOpen($t) ? 0 : ($t['st'] === 'Undone' ? 2 : 1), 'cb' => 'y:h:' . $t['id']];
     usort($it, fn($a, $b) => [$a['at'], $a['n']] <=> [$b['at'], $b['n']]);
     return $it;
 }
@@ -777,6 +803,8 @@ function slipDays(string $t, string $today): array {
 const ASK = [
     'name' => ['Как назвать?', []],
     'tname' => ["Как назвать сами задачи? Номер добавлю в конце: «Медитация (1)»", ['Как проект' => '-']],
+    'icon' => ['Какая иконка у проекта? Выбери или пришли любой эмодзи', ['🧘' => '🧘', '💪' => '💪', '🏃' => '🏃', '📚' => '📚', '🧠' => '🧠', '💧' => '💧', '😴' => '😴', '🦷' => '🦷', '🔁' => '🔁', '✍️' => '✍️', 'Без иконки' => '-']],
+    'ticon' => ['Какая иконка у задач? Выбери или пришли любой эмодзи', ['Как у проекта' => '=', 'Без иконки' => '-', '✅' => '✅', '🎯' => '🎯', '🔥' => '🔥', '⭐' => '⭐', '☑️' => '☑️']],
     'cstart' => ['С какого дня считать? Можно написать дату: 12.12 или 12.12.2026', ['Сегодня' => 'сегодня', 'Вчера' => 'вчера']],
     'mode' => ["Что делать со стриком после срыва?\n\n<b>Строгий</b> — считать заново\n<b>Мягкий</b> — вычесть один день и считать дальше", ['Строгий' => 'строгий', 'Мягкий' => 'мягкий']],
     'goal' => ['Какая цель в днях? Можно написать своё число', ['7' => '7', '30' => '30', '90' => '90', '365' => '365', 'Без цели' => '-']],
@@ -793,7 +821,7 @@ const ASK = [
     'count' => ['Сколько повторений? Можно написать своё число', ['10' => '10', '21' => '21', '30' => '30', '60' => '60', '90' => '90']],
     'more' => ['Сколько повторений добавить?', ['5' => '5', '10' => '10', '30' => '30']],
 ];
-const FLOWS = ['d' => ['name', 'when', 'repeat', 'notify'], 'c' => ['name', 'cstart', 'mode', 'goal'], 'p' => ['name', 'dose', 'times', 'freq', 'len', 'rest', 'cycles', 'start', 'ok'], 'h' => ['name', 'tname', 'inv', 'count', 'times', 'freq', 'start', 'ok']];
+const FLOWS = ['d' => ['name', 'when', 'repeat', 'notify'], 'c' => ['name', 'cstart', 'mode', 'goal'], 'p' => ['name', 'dose', 'times', 'freq', 'len', 'rest', 'cycles', 'start', 'ok'], 'h' => ['name', 'tname', 'icon', 'ticon', 'inv', 'count', 'times', 'freq', 'start', 'ok']];
 
 /** Ответ на вопрос → изменения полей. */
 function readAnswer(string $f, string $t, int $now): array {
@@ -803,6 +831,10 @@ function readAnswer(string $f, string $t, int $now): array {
     switch ($f) {
         case 'name': if ($t === '' || $t[0] === '/') throw new SpecError('Напиши название'); return ['name' => mb_substr($t, 0, 100)];
         case 'tname': if ($t === '') throw new SpecError('Напиши название'); return ['tname' => $none ? '' : mb_substr($t, 0, 90)];
+        case 'ticon': if ($t === '=') return ['ticon' => '=']; // дальше как у проекта
+        case 'icon':
+            if (!$none && !isEmoji($t)) throw new SpecError('Пришли один эмодзи, например 🧘');
+            return [$f => $none ? null : $t];
         case 'cstart': $d = nearDate($t, $today); if ($d > $today) throw new SpecError('Дата должна быть не позже сегодняшней'); return ['start' => $d];
         case 'when': return parseWhen($t, $now);
         case 'repeat': if (!$none && !isset(REPEATS[$t])) throw new SpecError('Выбери кнопкой'); return ['repeat' => $none ? null : REPEATS[$t]];
@@ -828,6 +860,12 @@ function readAnswer(string $f, string $t, int $now): array {
 
 function flowSet(?array $f): void { state(function ($s) use ($f) { if ($f) $s['flow'] = $f; else unset($s['flow']); return $s; }); }
 
+/** Ровно один эмодзи: с оттенком кожи, флаг, цифра в рамке или составной. */
+function isEmoji(string $t): bool {
+    $one = '(?:[\x{1F1E6}-\x{1F1FF}]{2}|[0-9#*]\x{FE0F}?\x{20E3}|(?:[\x{2139}\x{203C}\x{2049}]|[^\x{0}-\x{7F}\pL\pN\pP\pZ\pM\p{Cc}\x{200D}\x{1F1E6}-\x{1F1FF}\x{1F3FB}-\x{1F3FF}])[\x{FE0F}\x{1F3FB}-\x{1F3FF}\x{E0020}-\x{E007F}]*)';
+    return (bool) preg_match("/^$one(?:\\x{200D}$one)*$/u", $t);
+}
+function taskIcon(array $d): ?string { return $d['ticon'] === '=' ? $d['icon'] : $d['ticon']; }
 function taskName(array $d): string { return ($d['tname'] ?? '') !== '' ? $d['tname'] : $d['name']; }
 function invText(array $d): string {
     if (!$d['inv'] && !$d['tinv']) return '';
@@ -871,7 +909,7 @@ function flowAsk(array $f, int $now): array {
         if ($f['k'] === 'p') $t = '<b>💊 ' . esc($d['name']) . "</b>\n" . planText($d) . "\n📌 Начало " . dmy($d['start']);
         else {
             $sl = planSlots($d['count'], $d['times'], $d['every'], $d['days'], max($d['start'], dayKey($now)), $now);
-            $t = '<b>🔁 ' . esc($d['name']) . "</b>\n📝 Задачи: " . esc(taskName($d)) . ' (1), (2)…' . invText($d) . "\n" . plural($d['count'], 'повторение', 'повторения', 'повторений') . "\n⏰ " . implode(', ', array_map('hm', $d['times'])) . ' · ' . freqText($d['every'], $d['days'])
+            $t = '<b>' . ($d['icon'] ?: '🔁') . ' ' . esc($d['name']) . "</b>\n📝 Задачи: " . (($i = taskIcon($d)) ? "$i " : '') . esc(taskName($d)) . ' (1), (2)…' . invText($d) . "\n" . plural($d['count'], 'повторение', 'повторения', 'повторений') . "\n⏰ " . implode(', ', array_map('hm', $d['times'])) . ' · ' . freqText($d['every'], $d['days'])
                 . "\n📆 " . loc($sl[0])->format('d.m.Y') . ' — ' . loc(end($sl))->format('d.m.Y') . "\n\nСоздам проект в Kaizen и по задаче на каждое повторение.";
         }
         return [$t . "\n\nВсё верно?", kb([[btn('✅ Создать', 'f:ok'), btn('✖️ Отмена', 'f:!')]])];
@@ -879,7 +917,7 @@ function flowAsk(array $f, int $now): array {
     [$q, $opts] = ASK[$step];
     $b = [];
     foreach ($opts as $n => $v) $b[] = btn((string) $n, 'f:' . $v);
-    $k = array_chunk($b, count($b) > 3 && mb_strlen(implode('', array_keys($opts))) > 30 ? 2 : 5);
+    $k = $step === 'icon' ? array_chunk($b, 5) : array_chunk($b, count($b) > 3 && mb_strlen(implode('', array_keys($opts))) > 30 ? 2 : 5);
     $k[] = [btn('✖️ Отмена', 'f:!')];
     return [(isset($f['d']['name']) && empty($f['id']) ? '<b>' . esc($f['d']['name']) . "</b>\n\n" : '') . $q, kb($k)];
 }
@@ -942,17 +980,17 @@ function create(string $k, array $d, int $now): array {
     if ($k === 'd') return cardOf('d', add('dates', $d)['id'], $now, '✅ Создано');
     if ($k === 'c') return cardOf('c', add('counters', $d + ['record' => 0, 'on' => true])['id'], $now, '✅ Создано');
     if ($k === 'p') return cardOf('p', add('pills', $d + ['len' => null, 'rest' => 0, 'cycles' => null, 'on' => true, 'end' => null, 'next' => null])['id'], $now, '✅ Создано');
-    $h = add('habits', ['name' => $d['name'], 'st' => 'In process (I am)', 'inv' => $d['inv']], '🔁', true);
+    $h = add('habits', ['name' => $d['name'], 'st' => 'In process (I am)', 'inv' => $d['inv'], 'icon' => $d['icon']], true);
     setPlan($h['id'], ['times' => $d['times'], 'every' => $d['every'], 'days' => $d['days']]);
-    addTasks($h['id'], taskName($d), $d['tinv'], planSlots($d['count'], $d['times'], $d['every'], $d['days'], max($d['start'], dayKey($now)), $now), 0);
+    addTasks($h['id'], taskName($d), $d['tinv'], taskIcon($d), planSlots($d['count'], $d['times'], $d['every'], $d['days'], max($d['start'], dayKey($now)), $now), 0);
     // Шаблон применяется в фоне и может перезаписать свойства: в конце ставим свои ещё раз
-    pushJobs([['op' => 'fix', 'h' => $h['id'], 'id' => $h['id'], 'after' => $now + 45, 'props' => toNotion('habits', ['name' => $d['name'], 'st' => 'In process (I am)', 'inv' => $d['inv']])]]);
+    pushJobs([['op' => 'fix', 'h' => $h['id'], 'id' => $h['id'], 'after' => $now + 45, 'props' => toNotion('habits', ['name' => $d['name'], 'st' => 'In process (I am)', 'inv' => $d['inv']]), 'icon' => pageBody('habits', ['icon' => $d['icon']])['icon']]]);
     return cardOf('h', $h['id'], $now, '✅ Создано. Задачи появятся в Kaizen за минуту-две');
 }
 
-function addTasks(string $h, string $name, array $inv, array $sl, int $n): void {
+function addTasks(string $h, string $name, array $inv, ?string $icon, array $sl, int $n): void {
     $jobs = [];
-    foreach ($sl as $i => $t) $jobs[] = ['op' => 'add', 'h' => $h, 'name' => $name . ' (' . ($n + $i + 1) . ')', 'at' => $t, 'inv' => $inv];
+    foreach ($sl as $i => $t) $jobs[] = ['op' => 'add', 'h' => $h, 'name' => $name . ' (' . ($n + $i + 1) . ')', 'at' => $t, 'inv' => $inv, 'icon' => $icon];
     pushJobs($jobs);
 }
 
@@ -960,7 +998,7 @@ function addTasks(string $h, string $name, array $inv, array $sl, int $n): void 
 function editTasks(string $id, callable $patch): string {
     $jobs = [];
     foreach (tasksOf($id) as $i => $t) {
-        $p = array_filter($patch($t, $i + 1), fn($v, $k) => ($t[$k] ?? null) !== $v, ARRAY_FILTER_USE_BOTH);
+        $p = array_filter($patch($t, $i + 1), fn($v, $k) => !array_key_exists($k, $t) || $t[$k] !== $v, ARRAY_FILTER_USE_BOTH);
         if (!$p) continue;
         put('tasks', $t['id'], $p + $t);
         $jobs[] = ['op' => 'prop', 'h' => $id, 'id' => $t['id'], 'p' => $p];
@@ -972,6 +1010,12 @@ function editTasks(string $id, callable $patch): string {
 function habitEdit(string $id, array $a, int $now): array {
     $h = item('habits', $id);
     if (isset($a['name'])) { save('habits', $id, $a); return cardOf('h', $id, $now, '✏️ Изменено'); }
+    if (array_key_exists('icon', $a)) { save('habits', $id, $a); return cardOf('h', $id, $now, '🎨 Изменено'); }
+    if (array_key_exists('ticon', $a)) {
+        if (jobsLeft($id, 'add')) throw new SpecError('Задачи ещё создаются. Попробуй через пару минут');
+        $i = $a['ticon'] === '=' ? (($h['icon'] ?? null) ?: null) : $a['ticon'];
+        return cardOf('h', $id, $now, '🎨 Изменено' . editTasks($id, fn() => ['icon' => $i]));
+    }
     if (isset($a['tname'])) {
         if (jobsLeft($id, 'add')) throw new SpecError('Задачи ещё создаются. Попробуй через пару минут');
         $n = $a['tname'] !== '' ? $a['tname'] : $h['name'];
@@ -991,7 +1035,7 @@ function habitEdit(string $id, array $a, int $now): array {
     // считаем от последнего дня, чтобы «через день» не сбилось
     $w = array_values(array_filter(state()['jobs'] ?? [], fn($j) => $j['h'] === $id && $j['op'] === 'add'));
     $one = $ts[0] ?? $w[0] ?? ['name' => $h['name'], 'inv' => $h['inv'] ?? []]; // новые задачи такие же, как прежние
-    addTasks($id, bareName($one['name']), $one['inv'] ?? [], planSlots($a['more'], $p['times'], $p['every'], $p['days'], dayKey($last), $last), $n);
+    addTasks($id, bareName($one['name']), $one['inv'] ?? [], ($one['icon'] ?? null) ?: null, planSlots($a['more'], $p['times'], $p['every'], $p['days'], dayKey($last), $last), $n);
     return cardOf('h', $id, $now, '➕ Добавляю повторения');
 }
 
@@ -1315,22 +1359,23 @@ function runJobs(float $until): void {
     while (($j = (state()['jobs'] ?? [])[0] ?? null) && microtime(true) < $until) {
         if (($j['after'] ?? 0) > time()) return;
         try {
-            if ($j['op'] === 'add') add('tasks', ['h' => $j['h'], 'name' => $j['name'], 'at' => $j['at'], 'dt' => true, 'st' => 'Not started', 'inv' => $j['inv'] ?? []]);
+            if ($j['op'] === 'add') add('tasks', ['h' => $j['h'], 'name' => $j['name'], 'at' => $j['at'], 'dt' => true, 'st' => 'Not started', 'inv' => $j['inv'] ?? [], 'icon' => $j['icon'] ?? null]);
             elseif ($j['op'] === 'date') notion('PATCH', '/pages/' . $j['id'], ['properties' => toNotion('tasks', ['at' => $j['at']])]);
-            elseif ($j['op'] === 'fix') notion('PATCH', '/pages/' . $j['id'], ['properties' => $j['props']]);
+            elseif ($j['op'] === 'fix') sendPage('PATCH', '/pages/' . $j['id'], ['properties' => $j['props']] + (array_key_exists('icon', $j) ? ['icon' => $j['icon']] : []));
             elseif ($j['op'] === 'tpl') {
-                $x = notion('GET', '/pages/' . $j['id'])['properties'];
+                $g = notion('GET', '/pages/' . $j['id']);
+                $x = $g['properties'];
                 $keep = nProps(['Name' => ['title', pText($x, 'Name')], 'Type' => ['multi', array_column($x['Type']['multi_select'] ?? [], 'name')],
                     'Progress' => ['status', $x['Progress']['status']['name'] ?? 'In process (I am)'], 'Invest/Spend' => ['multi', pInv($x)]]);
                 notion('PATCH', '/pages/' . $j['id'], ['template' => template()]);
-                pushJobs([['op' => 'fix', 'h' => $j['h'], 'id' => $j['id'], 'after' => time() + 45, 'props' => $keep]]);
+                pushJobs([['op' => 'fix', 'h' => $j['h'], 'id' => $j['id'], 'after' => time() + 45, 'props' => $keep] + (in_array($g['icon']['type'] ?? '', ['emoji', 'external'], true) ? ['icon' => $g['icon']] : [])]);
             }
-            elseif ($j['op'] === 'prop') notion('PATCH', '/pages/' . $j['id'], ['properties' => toNotion('tasks', $j['p'])]);
+            elseif ($j['op'] === 'prop') sendPage('PATCH', '/pages/' . $j['id'], pageBody('tasks', $j['p']));
             else notion('PATCH', '/pages/' . $j['id'], ['in_trash' => true]);
         } catch (Throwable $e) {
-            logErr($e);
+            if (!$e instanceof SpecError) logErr($e);
             // Временный сбой: попробуем через минуту. Ошибка в самой задаче: пропускаем её.
-            if (!preg_match('/^Notion \w+: 4(00|04)/', $e->getMessage()) || ++$fail > 5) return;
+            if (!$e instanceof SpecError && !preg_match('/^Notion \w+: 4(00|04)/', $e->getMessage()) || ++$fail > 5) return;
         }
         state(function ($s) use ($j) { if (($s['jobs'][0] ?? null) == $j) array_shift($s['jobs']); return $s; });
     }
