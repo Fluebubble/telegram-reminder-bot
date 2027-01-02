@@ -10,19 +10,27 @@ function aiKey(): string {
     return is_file($f) ? trim((string) (include $f)) : '';
 }
 
+// Первая модель основная, остальные на случай перегрузки у Google
+const AI_SMART = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+const AI_FAST = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.8-flash'];
+
 /** Запрос к Gemini, ответ — разобранный JSON. $smart — модель посильнее, для проверки предложений. */
 function gemini(string $system, string $user, array $schema, bool $smart = false): array {
     if (aiKey() === '') throw new RuntimeException('Нет ключа Gemini');
-    $model = cfg()[$smart ? 'GEMINI_SMART' : 'GEMINI_FAST'] ?? ($smart ? 'gemini-3.8-flash' : 'gemini-3.5-flash-lite');
-    $url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent";
     $body = [
         'systemInstruction' => ['parts' => [['text' => $system . "\nОтветь только JSON по схеме: " . json_encode($schema, JSON_UNESCAPED_UNICODE)]]],
         'contents' => [['role' => 'user', 'parts' => [['text' => $user]]]],
     ];
     $full = $body + ['generationConfig' => ['responseFormat' => ['text' => ['mimeType' => 'application/json', 'schema' => $schema]], 'thinkingConfig' => ['thinkingLevel' => 'low']]];
     $head = ['x-goog-api-key: ' . aiKey()];
-    [$code, $r] = http('POST', $url, $head, $full);
-    if ($code === 400) [$code, $r] = http('POST', $url, $head, $body); // модель не знает какой-то из параметров: схема есть и в тексте
+    $code = 0;
+    $r = [];
+    foreach ((array) (cfg()[$smart ? 'GEMINI_SMART' : 'GEMINI_FAST'] ?? ($smart ? AI_SMART : AI_FAST)) as $model) {
+        $url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent";
+        [$code, $r] = http('POST', $url, $head, $full);
+        if ($code === 400) [$code, $r] = http('POST', $url, $head, $body); // модель не знает какой-то из параметров: схема есть и в тексте
+        if (!in_array($code, [404, 429, 500, 503], true)) break; // перегружена, закончился лимит или её убрали: берём следующую
+    }
     if ($code !== 200) throw new RuntimeException("Gemini: $code " . mb_substr((string) ($r['error']['message'] ?? $r['message'] ?? ''), 0, 200), $code);
     $t = '';
     foreach ($r['candidates'][0]['content']['parts'] ?? [] as $p) if (empty($p['thought'])) $t .= $p['text'] ?? '';
