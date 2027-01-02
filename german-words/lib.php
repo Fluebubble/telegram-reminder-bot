@@ -50,7 +50,7 @@ function http(string $method, string $url, array $headers, ?array $body): array 
     $ch = curl_init($url);
     $opt = [
         CURLOPT_CUSTOMREQUEST => $method, CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 25,
+        CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => strpos($url, 'googleapis') ? 75 : 25,
         CURLOPT_HTTPHEADER => array_merge(['Content-Type: application/json'], $headers),
     ];
     if ($body !== null) $opt[CURLOPT_POSTFIELDS] = json_encode($body, JSON_UNESCAPED_UNICODE);

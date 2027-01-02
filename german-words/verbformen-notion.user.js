@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Verbformen → Notion («Немецкие слова»)
 // @namespace    trots.stream
-// @version      1.0
+// @version      1.1
 // @description  Переносит слова из коллекции «new» в Notion и перекладывает их в «Saved in Notion»
 // @match        https://*.verbformen.net/*
 // @match        https://*.verbformen.ru/*
@@ -92,6 +92,7 @@
 
   async function readPage(url) {
     const r = await fetch(url, { credentials: 'same-origin' });
+    if (r.status === 404) return { ru: '', ex: [] }; // у наречий и союзов отдельной страницы нет
     if (!r.ok) throw new Error('страница слова: ошибка ' + r.status);
     const d = new DOMParser().parseFromString(await r.text(), 'text/html');
     const seen = new Set();

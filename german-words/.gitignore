@@ -4,3 +4,7 @@ words.json*
 tick.lock
 notion.lock
 error.log
+gemini.php
+details.json
+sent.json
+sug.json
