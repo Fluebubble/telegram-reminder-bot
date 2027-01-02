@@ -570,9 +570,13 @@ function tick(int $now): void {
             $snoozeSend = $snooze && ($r['last'] === null || $r['last'] < $r['snooze']);
             $due = isDue($r2, $now, $plan);
             if ($due || $snoozeSend) {
-                $t = '🔔 <b>' . esc(titleOf($r)) . '</b>' . ($r['text'] !== '' && $r['text'] !== $r['title'] ? "\n" . esc($r['text']) : '');
-                tg('sendMessage', ['chat_id' => $st['owner'], 'text' => $t, 'parse_mode' => 'HTML', 'reply_markup' => kb([
-                    [btn('✅ Готово', "ok:$id")], [btn('⏰ 10 мин', "s10:$id"), btn('1 час', "s60:$id"), btn('Завтра', "st:$id")]])]);
+                if ($due) {
+                    $orig = lastDue($r2, $now, $plan);
+                    state(function ($s) use ($id, $orig) { $s['orig'][$id] = $orig; return $s; });
+                }
+                [$t, $k] = reminderMsg($r);
+                if (!$due) $t = "🔁 Напоминаю ещё раз.\n$t" . dueNote(state()['orig'][$id] ?? null, $now);
+                tg('sendMessage', ['chat_id' => $st['owner'], 'text' => $t, 'parse_mode' => 'HTML', 'reply_markup' => $k]);
                 state(function ($s) use ($id, $now) {
                     $s['sent'] = array_filter($s['sent'] ?? [], fn($t) => $t > $now - 3 * 86400);
                     $s['sent'][$id] = $now;
@@ -638,3 +642,4 @@ function logErr(Throwable $e): void {
 require __DIR__ . '/track.php';
 require __DIR__ . '/chart.php';
 require __DIR__ . '/dates.php';
+require __DIR__ . '/snooze.php';

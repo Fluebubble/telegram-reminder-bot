@@ -480,7 +480,7 @@ function pillMsg(int $ts): array {
         $k[] = [btn('✅ ' . mb_substr($p['name'], 0, 24), "pt:$ts:{$p['id']}"), btn('⏭ Пропустить', "ps:$ts:{$p['id']}")];
     }
     if ($open > 1) array_unshift($k, [btn('✅ Принял всё', "pa:$ts")]);
-    if ($open) $k[] = [btn('⏰ 15 мин', "pz:$ts:15"), btn('⏰ 1 час', "pz:$ts:60")];
+    if ($open) $k[] = snoozeRow('p', (string) $ts);
     return [implode("\n", $l), kb($k), $open];
 }
 
@@ -643,7 +643,7 @@ function taskMsg(string $id, int $now): array {
         $l[] = ($t['st'] === 'Undone' ? '❌ Не сделано' : '✅ Сделано') . "\n" . bar($s['done'] / max(1, $s['all'])) . " {$s['done']}/{$s['all']}" . ($s['streak'] > 1 ? " · 🔥 {$s['streak']}" : '');
         return [implode("\n", $l), kb([[btn('↩️ Отменить', "hu:$id"), btn('Открыть', 'h:v:' . $t['h'])]])];
     }
-    return [implode("\n", $l), kb([[btn('✅ Сделал', "hd:$id"), btn('❌ Не сделал', "hx:$id")], [btn('⏰ 15 мин', "hz:15:$id"), btn('⏰ 1 час', "hz:60:$id")]])];
+    return [implode("\n", $l), kb([[btn('✅ Сделал', "hd:$id"), btn('❌ Не сделал', "hx:$id")], snoozeRow('h', $id)])];
 }
 
 // ---------- Сегодня ----------
@@ -902,6 +902,7 @@ function invInput(array &$f, string $v): bool {
 
 function flowAsk(array $f, int $now): array {
     $step = $f['step'];
+    if ($step === 'z') return snoozeAsk();
     if ($step === 'inv') return invAsk($f);
     if ($step === 'notify') return notifyAsk($f);
     if ($step === 'ok') {
@@ -927,6 +928,11 @@ function flowInput(string $v, int $now): array {
     $f = state()['flow'] ?? null;
     if (!$f) throw new SpecError('Этот вопрос уже неактуален. Открой раздел заново');
     $k = $f['k'];
+    if ($k === 'z') {
+        $at = $v === '!' ? null : snoozeParse($v, $now);
+        flowSet(null);
+        return $at === null ? snoozeMenu($f['t'], $f['v'], $now) : snoozeSet($f['t'], $f['v'], $at, $now);
+    }
     if ($v === '!') {
         flowSet(null);
         return !empty($f['id']) ? cardOf($k, $f['id'], $now) : sectionOf($k, $now);
@@ -1055,7 +1061,7 @@ function say(int $chat, string $t, ?array $k = null): array {
 function trackUpdate(?array $cb, string $text, ?array $msg, int $chat, int $now): bool {
     if ($cb) {
         $d = $cb['data'] ?? '';
-        if (!preg_match('/^(c|p|h|d|m|f|y|pt|ps|pu|pa|pz|hd|hx|hu|hz):/', $d)) return false;
+        if (!preg_match('/^(c|p|h|d|m|f|y|pt|ps|pu|pa|pz|hd|hx|hu|hz|zm|zs|zt|zb):/', $d)) return false;
         $mid = $cb['message']['message_id'];
         $note = '';
         try { $v = trackButton($d, $chat, $now, $mid, $note); }
@@ -1102,6 +1108,7 @@ function trackButton(string $d, int $chat, int $now, int $mid, string &$note): ?
     $x = $a[0];
     $act = $a[1] ?? '';
     $id = $a[2] ?? '';
+    if ($x[0] === 'z') return snoozeButton($a, $now);
     if ($x === 'f') return flowInput(substr($d, 2), $now);
     if ($x === 'm') {
         if ($act === 'today') return dayView($now);
@@ -1119,8 +1126,7 @@ function trackButton(string $d, int $chat, int $now, int $mid, string &$note): ?
     if ($x[0] === 'p' && strlen($x) === 2) {
         $ts = (int) $act;
         if ($x === 'pz') {
-            state(function ($s) use ($ts, $id, $now) { $s['q'][] = ['at' => $now + 60 * (int) $id, 't' => 'p', 'v' => $ts]; unset($s['pm'][$ts]); return $s; });
-            return [pillMsg($ts)[0] . "\n\n⏰ Напомню через $id мин", kb([])];
+            return snoozeSet('p', (string) $ts, snoozeUntil($id, $now), $now);
         }
         if ($x === 'pa') { $m = marks(); foreach (pillsAt($ts) as $p) if (empty($m[$p['id']][$ts])) markPill($p['id'], $ts, 'Принял'); }
         else markPill($id, $ts, ['pt' => 'Принял', 'ps' => 'Пропустил', 'pu' => ''][$x]);
@@ -1129,8 +1135,7 @@ function trackButton(string $d, int $chat, int $now, int $mid, string &$note): ?
     }
     if ($x[0] === 'h' && strlen($x) === 2) {
         if ($x === 'hz') {
-            state(function ($s) use ($act, $id, $now) { $s['q'][] = ['at' => $now + 60 * (int) $act, 't' => 'h', 'v' => $id]; return $s; });
-            return [taskMsg($id, $now)[0] . "\n\n⏰ Напомню через $act мин", kb([])];
+            return snoozeSet('h', $id, snoozeUntil($act, $now), $now);
         }
         markTask($act, ['hd' => 'Done', 'hx' => 'Undone', 'hu' => 'Not started'][$x], $now);
         return taskMsg($act, $now);
@@ -1261,10 +1266,10 @@ function once(string $key, int $now): bool {
     return $new;
 }
 
-function sendPills(int $chat, int $ts, int $now, int $n): void {
+function sendPills(int $chat, int $ts, int $now, int $n, bool $again = false): void {
     [$t, $k, $open] = pillMsg($ts);
     if (!$open) return;
-    $m = say($chat, ($n ? '🔁 Ещё не отмечено. ' : '') . $t, $k);
+    $m = say($chat, ($n ? '🔁 Ещё не отмечено. ' : ($again ? '🔁 Напоминаю ещё раз. ' : '')) . $t . ($n || $again ? dueNote($ts, $now) : ''), $k);
     state(function ($s) use ($ts, $m, $n, $now) { $s['pm'][$ts] = ['mid' => $m['message_id'] ?? 0, 'n' => $n, 'at' => $now]; return $s; });
 }
 
@@ -1303,9 +1308,13 @@ function remindQueue(int $chat, int $now): void {
         return $s;
     });
     foreach ($due as $q) try {
-        if ($q['t'] === 'p') sendPills($chat, (int) $q['v'], $now, 0);
-        elseif (isOpen(item('tasks', $q['v']))) { [$x, $k] = taskMsg($q['v'], $now); say($chat, $x, $k); }
-    } catch (SpecError $e) {} // задачу уже удалили
+        if ($q['t'] === 'p') sendPills($chat, (int) $q['v'], $now, 0, true);
+        elseif (isOpen($x = item('tasks', $q['v']))) { [$t, $k] = taskMsg($q['v'], $now); say($chat, "🔁 Напоминаю ещё раз.\n$t" . dueNote($x['dt'] ? $x['at'] : null, $now), $k); }
+    } catch (SpecError $e) { // задачу уже удалили
+    } catch (Throwable $e) {
+        logErr($e);
+        state(function ($s) use ($q, $now) { $s['q'][] = ['at' => $now + 60] + $q; return $s; }); // не дошло: попробуем через минуту
+    }
 }
 
 /** Раз в день после 10:00: вехи счётчиков, рекорды, смена фаз курса. */

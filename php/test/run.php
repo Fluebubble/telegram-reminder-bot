@@ -82,13 +82,16 @@ $c = count($sent); handleUpdate($msg('/start', 9), $now); ok(count($sent) === $c
 handleUpdate($msg('завтра 10:30 Позвонить <b>'), $now); $id = array_key_first($db);
 ok(strpos($last(), 'Создано') !== false && strpos($last(), 'завтра 10:30') !== false && strpos($last(), '&lt;b&gt;') !== false, 'создание');
 $t = at('2026-12-05', 630);
-$cnt = function () use (&$sent) { return count(array_filter($sent, fn($s) => $s[0] === 'sendMessage' && strpos($s[1]['text'], '🔔') === 0)); };
+$cnt = function () use (&$sent) { return count(array_filter($sent, fn($s) => $s[0] === 'sendMessage' && strpos($s[1]['text'], '🔔') !== false)); };
 tick($t - 60); ok($cnt() === 0, 'рано');
 $failNotion = true; tick($t); $failNotion = false; ok($cnt() === 1, 'пришло');
 tick($t + 60); ok($cnt() === 1, 'без повтора при сбое Notion');
 ok($db[$id]['Активно']['checkbox'] === false, 'разовое выключилось');
 handleUpdate($press("s10:$id"), $t + 120); tick($t + 660); ok($cnt() === 1, 'отложено: рано');
 tick($t + 720); tick($t + 780); ok($cnt() === 2 && $db[$id]['Отложено до']['date'] === null, 'отложенное пришло один раз');
+ok(strpos($last(), 'Напоминаю ещё раз') !== false && strpos($last(), 'Было назначено: сегодня в 10:30 (12 мин назад)') !== false, 'исходное время: ' . $last());
+handleUpdate($press("zm:r:$id"), $t + 800); ok(strpos($last(), 'Когда напомнить') !== false, 'меню'); handleUpdate($press("zt:r:$id"), $t + 800); handleUpdate($msg('завтра 11:00'), $t + 800);
+ok(strpos($last(), 'Напомню завтра 11:00') !== false && $db[$id]['Отложено до']['date']['start'] === '2026-12-06T11:00:00', 'своё время: ' . $last()); tick(at('2026-12-06', 660)); ok(strpos($last(), 'вчера в 10:30 (1 день назад)') !== false, 'на другой день: ' . $last());
 handleUpdate($press("v:$id"), $t); ok(strpos($last(), "ID: $id") !== false, 'карточка');
 handleUpdate($msg('пн-пт 08:30', 7, "ID: $id"), $t); ok($db[$id]['Тип']['select']['name'] === 'Повтор' && strpos($last(), 'Изменено') !== false, 'правка ответом');
 handleUpdate($press("tg:$id"), $t); ok($db[$id]['Активно']['checkbox'] === false, 'пауза');
