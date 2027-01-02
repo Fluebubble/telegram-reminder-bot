@@ -59,7 +59,7 @@ function poolJob(int $now): void {
     [$cefr, $kind] = STEPS[step() - 1];
     if ($kind === 'own') return;
     if (count(array_filter(pool()['s'] ?? [], function ($x) use ($cefr, $kind) { return fits($x, $cefr, $kind); })) >= 3) return;
-    state(function ($s) use ($now) { $s['aiOff'] = $now + 600; return $s; }); // не чаще раза в 10 минут, даже при ошибках
+    state(function ($s) use ($now) { $s['aiOff'] = $now + 180; return $s; }); // не чаще раза в 3 минуты, даже при ошибках
     refill($cefr, $kind === 'text');
 }
 

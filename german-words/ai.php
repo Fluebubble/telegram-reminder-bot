@@ -23,22 +23,41 @@ function gemini(string $system, string $user, array $schema, bool $smart = false
     ];
     $full = $body + ['generationConfig' => ['responseFormat' => ['text' => ['mimeType' => 'application/json', 'schema' => $schema]], 'thinkingConfig' => ['thinkingLevel' => 'low']]];
     $head = ['x-goog-api-key: ' . aiKey()];
-    $code = 0;
-    $r = [];
+    $err = null;
     foreach ((array) (cfg()[$smart ? 'GEMINI_SMART' : 'GEMINI_FAST'] ?? ($smart ? AI_SMART : AI_FAST)) as $model) {
         $url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent";
         [$code, $r] = http('POST', $url, $head, $full);
         if ($code === 400) [$code, $r] = http('POST', $url, $head, $body); // модель не знает какой-то из параметров: схема есть и в тексте
-        if (!in_array($code, [404, 429, 500, 503], true)) break; // перегружена, закончился лимит или её убрали: берём следующую
+        if ($code === 200) {
+            $j = aiJson($r, $schema);
+            if ($j !== null) return $j;
+            $c = $r['candidates'][0] ?? [];
+            $err = new RuntimeException("Gemini: непонятный ответ ($model, " . ($c['finishReason'] ?? '-') . '): ' . mb_substr(clean((string) json_encode($c['content']['parts'] ?? $r, JSON_UNESCAPED_UNICODE)), 0, 400));
+            continue;
+        }
+        $err = new RuntimeException("Gemini: $code " . mb_substr((string) ($r['error']['message'] ?? $r['message'] ?? ''), 0, 200) . " ($model)", $code);
+        if (!in_array($code, [0, 404, 429, 500, 503], true)) break; // перегружена, закончился лимит или её убрали: берём следующую
     }
-    if ($code !== 200) throw new RuntimeException("Gemini: $code " . mb_substr((string) ($r['error']['message'] ?? $r['message'] ?? ''), 0, 200), $code);
+    throw $err;
+}
+
+/** Достаёт JSON из ответа: он бывает в ```json```, с текстом вокруг или списком без обёртки. */
+function aiJson(array $r, array $schema): ?array {
     $t = '';
     foreach ($r['candidates'][0]['content']['parts'] ?? [] as $p) if (empty($p['thought'])) $t .= $p['text'] ?? '';
-    $a = strpos($t, '{');
-    $b = strrpos($t, '}');
-    $j = $a === false || $b === false ? null : json_decode(substr($t, $a, $b - $a + 1), true);
-    if (!is_array($j)) throw new RuntimeException('Gemini: непонятный ответ');
-    return $j;
+    $t = trim((string) preg_replace('/^\s*```(?:json)?|```\s*$/u', '', $t));
+    $j = json_decode($t, true);
+    foreach ([['{', '}'], ['[', ']']] as [$o, $c]) {
+        if (is_array($j)) break;
+        $a = strpos($t, $o);
+        $b = strrpos($t, $c);
+        if ($a !== false && $b !== false && $b > $a) $j = json_decode(substr($t, $a, $b - $a + 1), true);
+    }
+    if (!is_array($j) || !$j) return null;
+    $keys = array_keys($schema['properties']);
+    if (isset($j[0]) && is_array($j[0]) && array_intersect_key($j[0], array_flip($keys))) $j = $j[0]; // объект внутри списка
+    elseif (isset($j[0])) $j = $keys === ['items'] ? ['items' => $j] : []; // список вместо объекта
+    return array_intersect_key($j, array_flip($keys)) ? $j : null;
 }
 
 function obj(array $props): array { return ['type' => 'object', 'properties' => $props, 'required' => array_keys($props)]; }
